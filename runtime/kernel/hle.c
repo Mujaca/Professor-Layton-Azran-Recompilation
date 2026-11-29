@@ -5271,16 +5271,10 @@ static void dispatch_ipc(uint32_t handle) {
                    params[1], params[2],
                    (uint32_t)((c->tpidruro >> 12) & 0xFu), arm_last_block, c->r[14]);
             arm_trace_thread_dump((int)((c->tpidruro >> 12) & 0xFu), 24);
-            {
-                uint32_t q;
-                printf("[errctx] object 3D66C0:");
-                for (q = 0; q < 8; q++) {
-                    uint32_t w = 0;
-                    memcpy(&w, c->mem + (0x3D66C0u & 0x1FFFFFFFu) + q * 4, 4);
-                    printf(" %08X", w);
-                }
-                printf("\n");
-            }
+            /* Frueher folgte hier ein Dump eines festen Spielobjekts; eine
+               Spieladresse gehoert nicht in den generischen Kernel
+               (AGENTS.md). Gezielte Speicherinspektion: tools/g3ds.py
+               guest-watch. */
             fflush(stdout);
         }
     }
