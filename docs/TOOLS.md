@@ -34,6 +34,7 @@ python tools/scene.py froenborg --renderer soft  # Continue Slot 1: 3D-Dialog Fr
 python tools/scene.py raetsel1 --wav --profile   # Continue Slot 2 (Spielstand nach Raetsel 001)
 python tools/scene.py fixture-raetsel1           # erzeugt den Slot-2-Spielstand neu (~3 min)
 python tools/scene.py daily-puzzle               # Bonuses -> Daily Puzzle -> Download ohne Netz (~5 min)
+python tools/scene.py lupe                       # Continue -> Dialoge -> Lupenmodus im Luftschiff (~3 min, Test magnifier-mouse)
 python tools/scene.py froenborg --every 150 --extra 600   # Bildfolge, 600 Gast-Frames laenger
 python tools/scene.py titel --press touch@g2550:20:160:64 --target 2850   # eigene Eingaben
 python tools/scene.py froenborg --renderer soft --tag soft --every 50      # -> scratch/scene/froenborg-soft/
@@ -304,6 +305,17 @@ Verglichen werden r0-r14, NZCVQ/GE und der Daten-Digest.
 Neue Semantikfehler zuerst hier reproduzieren und dann als festen Fall in
 `tests/mvp_selftest.py` aufnehmen.
 
+`tests/mvp_selftest.py` prueft ausserdem die Funktions-Hooks (Modding
+Stufe C, `hook_tests`): synthetischer Code (Aufrufer, Blattfunktion,
+rekursive Funktion) wird recompiliert; jede Funktion muss die Hook-Pruefung
+tragen, `arm_hook_enter` mit C-Rueckrufen (before aendert Argument, replace
+ueberspringt den Rumpf samt Seiteneffekt, after je Rekursionsebene mit
+`entry`, Flags 0 = unveraendert, SP/r4 erhalten) und einmal durchgehend mit
+Lua (`lua_host.c` + `mod_hooks.c`, Mod-Skript in `out/selftest/hooks_mods`).
+Werkzeuge, die generierten Code linken (`self_trace.py`,
+`recomp_difftest.py`, `vfp_difftest.py`), brauchen dafuer
+`runtime/cpu/arm_hooks.c`.
+
 `tools/vfp_difftest.py`: prueft die VFP-/Float-Semantik gegen Unicorn.
 Erzeugt Arithmetik (f32/f64: add/sub/mul/div, abs/neg/sqrt), die
 Multiply-Accumulate-Familie, alle VCVT-Richtungen inkl. Festkomma (`#fbits`),
@@ -439,7 +451,7 @@ Selbsttest: `python tools/selftest_tools.py`.
 | `python tests/fs_archive_test.py` | fs-Archive (SaveData/Ext/Shared/System): Host-Layout, Result-Codes, Datei-/Verzeichnisoperationen, Directory-Eintraege |
 | `python tests/audio_test.py` | DSP-HLE-Dekodierung/Resampling (ADPCM inkl. s16-Verlauf, PCM8/16, lineare Interpolation mit Azahar-Rundung) |
 | `python tests/vs_test.py [n]` | Vertex-Shading je Draw (dedupliziert, auf den Raster-Pool verteilt, `p_vs_shade_draw`) bitgleich gegen den seriellen Pfad (`p_load_attrs` + `p_vs_process` je Position): zufaellige VS-Programme inkl. Flusskontrolle, Swizzles, Uniforms, Sonderwerte (0, inf, NaN, Denormale), u8/u16-Indizes, Rundungsmodus des Aufrufers |
-| `python tests/lua_host_test.py` | Lua-Mods (`runtime/modding/lua_host.c`, docs/MODDING.md Stufe B) mit synthetischen Skripten und falschem Gastspeicher: Sandbox (kein io/os/debug/package, require nur `scripts/` des Mods, keine Binaer-Chunks, feste Zufallssaat), `mem.*`/`input.*`/`host.*`/`guest.*`, Prioritaet bei `input.set`, Fehler-Isolation mit Traceback, Instruktionsbudget (auch gegen `pcall`/`xpcall`/Koroutinen) |
+| `python tests/lua_host_test.py` | Lua-Mods (`runtime/modding/lua_host.c`, docs/MODDING.md Stufe B) mit synthetischen Skripten und falschem Gastspeicher: Sandbox (kein io/os/debug/package, require nur `scripts/` des Mods, keine Binaer-Chunks, feste Zufallssaat), `mem.*`/`input.*`/`host.*`/`guest.*`, Prioritaet bei `input.set`, Fehler-Isolation mit Traceback, Instruktionsbudget (auch gegen `pcall`/`xpcall`/Koroutinen), Funktions-Hooks (Stufe C) auf einer falschen Funktionstabelle (Adresspruefung, `regs`/`entry`, before/after/replace, Rueckgabewerte, Prioritaet, Fehler/Budget im Hook, Flags) |
 | `python tests/dsp_hle_test.py` | DSP-HLE-Frame-Verarbeitung: Regionenwahl ueber Frame-Counter (inkl. Wraparound), Dirty-Bits, Status-Rueckschreiben, `u32_dsp`, Sleep-Reply nach zwei Frames, DSP-RAM-Nullung bei Initialize |
 
 Nicht im Gate: `python tests/lighting_test.py [n]` vergleicht das

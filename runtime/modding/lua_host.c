@@ -1,4 +1,5 @@
-/* Lua-Mods (Stufe B), siehe lua_host.h und docs/MODDING.md.
+/* Lua-Mods (Stufe B, Funktions-Hooks Stufe C), siehe lua_host.h und
+ * docs/MODDING.md.
  *
  * Sandbox: geoeffnet werden nur base, string, table, math, utf8 und
  * coroutine (third_party/lua, ohne io/os/debug/package). Aus base entfernt:
@@ -36,6 +37,7 @@ typedef struct {
     int load_ref;      /* Liste der on_load-Funktionen */
     int frame_ref;     /* Liste der on_frame-Funktionen */
     int loaded_ref;    /* require-Cache */
+    int hook_ref;      /* Funktions-Hooks: idx -> {b = {fn...}, a = {fn...}, r = fn} */
 } LMod;
 
 static struct {
@@ -57,6 +59,12 @@ static struct {
     HidRingInput base;
     MluaInputOverride *ov;
     MluaInputOverride ov_none;
+    /* Funktions-Hooks (Stufe C) */
+    MluaHookOps hook;
+    int regs_ref, entry_ref;        /* Userdata regs / entry */
+    uint32_t *cur_regs;             /* nur waehrend eines Hook-Aufrufs gesetzt */
+    const uint32_t *cur_entry;
+    uint32_t cur_addr;
 } g;
 
 /* ------------------------------------------------------------------ */
@@ -458,9 +466,9 @@ static int api_input_set(lua_State *L) {
 static int api_host_mouse(lua_State *L) {
     MluaMouse mm;
     memset(&mm, 0, sizeof(mm));
-    mm.x = mm.y = -1;
+    mm.x = mm.y = mm.top_x = mm.top_y = -1;
     if (g.host.mouse != NULL) g.host.mouse(&mm);
-    lua_createtable(L, 0, 5);
+    lua_createtable(L, 0, 8);
     lua_pushinteger(L, mm.x);
     lua_setfield(L, -2, "x");
     lua_pushinteger(L, mm.y);
@@ -471,6 +479,12 @@ static int api_host_mouse(lua_State *L) {
     lua_setfield(L, -2, "down");
     lua_pushboolean(L, mm.over_window);
     lua_setfield(L, -2, "over_window");
+    lua_pushinteger(L, mm.top_x);
+    lua_setfield(L, -2, "top_x");
+    lua_pushinteger(L, mm.top_y);
+    lua_setfield(L, -2, "top_y");
+    lua_pushboolean(L, mm.inside_top);
+    lua_setfield(L, -2, "inside_top");
     return 1;
 }
 
@@ -506,6 +520,49 @@ static int api_guest_vblank(lua_State *L) {
     lua_pushinteger(L, (lua_Integer)g.vblanks);
     return 1;
 }
+
+/* ------------------------------------------------------------------ */
+/* regs / entry (Funktions-Hooks)                                      */
+
+/* "r0".."r15", "sp", "lr", "pc" -> 0..15, sonst -1. */
+static int reg_index_of(const char *k) {
+    if (strcmp(k, "sp") == 0) return 13;
+    if (strcmp(k, "lr") == 0) return 14;
+    if (strcmp(k, "pc") == 0) return 15;
+    if (k[0] == 'r' && k[1] >= '0' && k[1] <= '9') {
+        if (k[2] == 0) return k[1] - '0';
+        if (k[1] == '1' && k[2] >= '0' && k[2] <= '5' && k[3] == 0) return 10 + (k[2] - '0');
+    }
+    return -1;
+}
+
+/* Upvalue 1: 0 = regs (lesen/schreiben), 1 = entry (nur lesen). */
+static int regs_index(lua_State *L) {
+    int is_entry = (int)lua_tointeger(L, lua_upvalueindex(1));
+    const uint32_t *r = is_entry ? g.cur_entry : g.cur_regs;
+    const char *k = lua_type(L, 2) == LUA_TSTRING ? lua_tostring(L, 2) : "?";
+    int i = reg_index_of(k);
+    if (r == NULL) return luaL_error(L, "%s nur innerhalb eines Hooks gueltig", is_entry ? "entry" : "regs");
+    if (i < 0) return luaL_error(L, "regs: unbekanntes Register '%s' (r0..r15, sp, lr, pc)", k);
+    lua_pushinteger(L, (lua_Integer)(i == 15 ? g.cur_addr : r[i]));
+    return 1;
+}
+
+static int regs_newindex(lua_State *L) {
+    int is_entry = (int)lua_tointeger(L, lua_upvalueindex(1));
+    const char *k = lua_type(L, 2) == LUA_TSTRING ? lua_tostring(L, 2) : "?";
+    int i = reg_index_of(k);
+    lua_Integer v;
+    if (is_entry) return luaL_error(L, "entry ist nur lesbar");
+    if (g.cur_regs == NULL) return luaL_error(L, "regs nur innerhalb eines Hooks gueltig");
+    if (i < 0) return luaL_error(L, "regs: unbekanntes Register '%s' (r0..r15, sp, lr, pc)", k);
+    if (i == 15) return luaL_error(L, "regs.pc/r15 ist nicht schreibbar");
+    v = luaL_checkinteger(L, 3);
+    g.cur_regs[i] = (uint32_t)(uint64_t)v;
+    return 0;
+}
+
+static int api_hook_add(lua_State *L);
 
 /* ------------------------------------------------------------------ */
 /* Aufbau der VM                                                       */
@@ -593,6 +650,26 @@ static void build_sandbox(lua_State *L) {
     set_fn(L, "xpcall", sb_xpcall);
     lua_pop(L, 1);
     build_api(L);
+
+    /* regs / entry: je ein Userdata fuer alle Hooks; gelesen wird immer der
+     * Registersatz des gerade laufenden Hooks. */
+    for (i = 0; i < 2; i++) {
+        lua_newuserdatauv(L, 0, 0);
+        lua_createtable(L, 0, 4);
+        lua_pushinteger(L, i);
+        lua_pushcclosure(L, regs_index, 1);
+        lua_setfield(L, -2, "__index");
+        lua_pushinteger(L, i);
+        lua_pushcclosure(L, regs_newindex, 1);
+        lua_setfield(L, -2, "__newindex");
+        lua_pushstring(L, i ? "entry" : "regs");
+        lua_setfield(L, -2, "__name");
+        lua_pushboolean(L, 0);
+        lua_setfield(L, -2, "__metatable");
+        lua_setmetatable(L, -2);
+        if (i == 0) g.regs_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+        else g.entry_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    }
 }
 
 /* Eigene Umgebung je Mod: globale Variablen des Mods, Lesen faellt auf die
@@ -622,6 +699,22 @@ static void build_env(lua_State *L, int idx) {
     lua_pushcclosure(L, sb_load, 2);
     lua_setfield(L, -2, "load");
 
+    /* hook = {before, after, replace} (Stufe C) */
+    {
+        static const struct { const char *name; int kind; } hk[] = {
+            {"before", MLUA_HOOK_BEFORE}, {"after", MLUA_HOOK_AFTER}, {"replace", MLUA_HOOK_REPLACE},
+        };
+        int k;
+        lua_createtable(L, 0, 3);
+        for (k = 0; k < 3; k++) {
+            lua_pushinteger(L, idx);
+            lua_pushinteger(L, hk[k].kind);
+            lua_pushcclosure(L, api_hook_add, 2);
+            lua_setfield(L, -2, hk[k].name);
+        }
+        lua_setfield(L, -2, "hook");
+    }
+
     /* mod = {name, priority, on_load, on_frame} */
     lua_newtable(L);
     lua_pushstring(L, m->name);
@@ -641,6 +734,8 @@ static void build_env(lua_State *L, int idx) {
     m->frame_ref = luaL_ref(L, LUA_REGISTRYINDEX);
     lua_newtable(L);
     m->loaded_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    lua_newtable(L);
+    m->hook_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 }
 
 static int msgh(lua_State *L) {
@@ -650,14 +745,32 @@ static int msgh(lua_State *L) {
     return 1;
 }
 
+static void hook_update(uint32_t idx);
+
+/* Alle Funktionen, auf die der Mod Hooks gesetzt hat, neu bewerten (nach
+ * dem Deaktivieren bzw. beim Beenden). */
+static void hook_update_mod(LMod *m) {
+    lua_State *L = g.L;
+    if (L == NULL || m->hook_ref == 0) return;
+    lua_rawgeti(L, LUA_REGISTRYINDEX, m->hook_ref);
+    lua_pushnil(L);
+    while (lua_next(L, -2) != 0) {
+        lua_pop(L, 1);
+        if (lua_isinteger(L, -1)) hook_update((uint32_t)lua_tointeger(L, -1));
+    }
+    lua_pop(L, 1);
+}
+
 static void disable_mod(LMod *m) {
     m->disabled = 1;
     log_line(m->name, "deaktiviert (keine weiteren Aufrufe, das Spiel laeuft weiter)");
+    hook_update_mod(m);
 }
 
 /* Funktion + nargs Argumente liegen oben; geschuetzt mit Budget aufrufen.
- * 0 = Fehler (geloggt, Mod deaktiviert). */
-static int call_mod(LMod *m, int nargs) {
+ * 1 = ok (nres Ergebnisse liegen oben), 0 = Fehler (geloggt, Mod
+ * deaktiviert, nichts liegt oben). */
+static int call_mod_n(LMod *m, int nargs, int nres) {
     lua_State *L = g.L;
     int base = lua_gettop(L) - nargs;
     int st;
@@ -665,7 +778,7 @@ static int call_mod(LMod *m, int nargs) {
     lua_insert(L, base);
     g.used = 0;
     g.exhausted = 0;
-    st = lua_pcall(L, nargs, 0, base);
+    st = lua_pcall(L, nargs, nres, base);
     lua_remove(L, base);
     g.exhausted = 0;
     if (st != LUA_OK) {
@@ -676,6 +789,10 @@ static int call_mod(LMod *m, int nargs) {
         return 0;
     }
     return 1;
+}
+
+static int call_mod(LMod *m, int nargs) {
+    return call_mod_n(m, nargs, 0);
 }
 
 /* Alle Funktionen einer Liste (Registry-Referenz) des Mods aufrufen. */
@@ -692,6 +809,217 @@ static void run_list(LMod *m, int ref, int with_frame) {
         n = (lua_Integer)lua_rawlen(L, -1);    /* on_frame kann weitere anhaengen */
     }
     lua_pop(L, 1);
+}
+
+/* ------------------------------------------------------------------ */
+/* Funktions-Hooks (Stufe C)                                           */
+
+/* Hook-Tabelle {b, a, r} des Mods fuer idx auf den Stack (1) oder nichts (0). */
+static int push_mod_hooks(LMod *m, uint32_t idx) {
+    lua_State *L = g.L;
+    lua_rawgeti(L, LUA_REGISTRYINDEX, m->hook_ref);
+    if (lua_rawgeti(L, -1, (lua_Integer)idx) != LUA_TTABLE) {
+        lua_pop(L, 2);
+        return 0;
+    }
+    lua_remove(L, -2);
+    return 1;
+}
+
+static uint32_t hook_flags_of(uint32_t idx) {
+    lua_State *L = g.L;
+    uint32_t f = 0;
+    int i;
+    for (i = 0; i < g.nmods; i++) {
+        LMod *m = &g.mods[i];
+        if (m->disabled || !push_mod_hooks(m, idx)) continue;
+        if (lua_getfield(L, -1, "b") == LUA_TTABLE && lua_rawlen(L, -1) > 0) f |= MLUA_HOOK_BEFORE;
+        lua_pop(L, 1);
+        if (lua_getfield(L, -1, "a") == LUA_TTABLE && lua_rawlen(L, -1) > 0) f |= MLUA_HOOK_AFTER;
+        lua_pop(L, 1);
+        if (lua_getfield(L, -1, "r") == LUA_TFUNCTION) f |= MLUA_HOOK_REPLACE;
+        lua_pop(L, 2);
+    }
+    return f;
+}
+
+static void hook_update(uint32_t idx) {
+    if (g.hook.set_flags != NULL) g.hook.set_flags(idx, g.L != NULL ? hook_flags_of(idx) : 0);
+}
+
+/* hook.before/after/replace(addr, fn). Upvalues: Mod-Index, Art. */
+static int api_hook_add(lua_State *L) {
+    static const char *const kname[] = {"", "before", "after", "", "replace"};
+    LMod *m = cur_mod(L);
+    int kind = (int)lua_tointeger(L, lua_upvalueindex(2));
+    lua_Integer a = luaL_checkinteger(L, 1);
+    uint32_t idx = 0, prev = 0;
+    int r;
+    char msg[256];
+    luaL_checktype(L, 2, LUA_TFUNCTION);
+    if (a < 0 || a > 0xFFFFFFFFll) return luaL_error(L, "hook.%s: Adresse %I ausserhalb 0..0xFFFFFFFF", kname[kind], a);
+    if (g.hook.find == NULL) return luaL_error(L, "hook.%s: Funktions-Hooks nicht verfuegbar", kname[kind]);
+    r = g.hook.find((uint32_t)a, &idx, &prev);
+    if (r == 0) {
+        if (prev != 0)
+            snprintf(msg, sizeof(msg),
+                     "hook.%s: 0x%08X ist kein Funktionsanfang (naechster davor: 0x%08X, +0x%X). "
+                     "Hooks gehen nur auf den Anfang einer Funktion (fn_XXXXXXXX im generierten Code)",
+                     kname[kind], (unsigned)a, (unsigned)prev, (unsigned)((uint32_t)a - prev));
+        else
+            snprintf(msg, sizeof(msg), "hook.%s: 0x%08X ist kein Funktionsanfang (vor der ersten Funktion)",
+                     kname[kind], (unsigned)a);
+        return luaL_error(L, "%s", msg);
+    }
+    if (r < 0) {
+        snprintf(msg, sizeof(msg), "hook.%s: 0x%08X ist ein Funktionseintrag ohne Uebersetzung (Stub), kein Hook moeglich",
+                 kname[kind], (unsigned)a);
+        return luaL_error(L, "%s", msg);
+    }
+    lua_rawgeti(L, LUA_REGISTRYINDEX, m->hook_ref);
+    if (lua_rawgeti(L, -1, (lua_Integer)idx) != LUA_TTABLE) {
+        lua_pop(L, 1);
+        lua_createtable(L, 0, 3);
+        lua_pushvalue(L, -1);
+        lua_rawseti(L, -3, (lua_Integer)idx);
+    }
+    if (kind == MLUA_HOOK_REPLACE) {
+        int i, me = (int)(m - g.mods);
+        for (i = 0; i < g.nmods; i++) {
+            LMod *o = &g.mods[i];
+            int has;
+            if (i == me || o->disabled || !push_mod_hooks(o, idx)) continue;
+            has = lua_getfield(L, -1, "r") == LUA_TFUNCTION;
+            lua_pop(L, 2);
+            if (has)
+                printf("[mods] Konflikt: hook.replace 0x%08X in %s und %s, %s gewinnt (hoehere Prioritaet)\n",
+                       (unsigned)a, o->name, m->name, (i > me ? o : m)->name);
+        }
+        lua_pushvalue(L, 2);
+        lua_setfield(L, -2, "r");
+    } else {
+        const char *field = kind == MLUA_HOOK_BEFORE ? "b" : "a";
+        if (lua_getfield(L, -1, field) != LUA_TTABLE) {
+            lua_pop(L, 1);
+            lua_newtable(L);
+            lua_pushvalue(L, -1);
+            lua_setfield(L, -3, field);
+        }
+        lua_pushvalue(L, 2);
+        lua_rawseti(L, -2, (lua_Integer)lua_rawlen(L, -2) + 1);
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 2);
+    hook_update(idx);
+    return 0;
+}
+
+void mlua_set_hook_ops(const MluaHookOps *ops) {
+    if (ops != NULL) g.hook = *ops;
+    else memset(&g.hook, 0, sizeof(g.hook));
+}
+
+/* before/after-Listen aller Mods in Mod-Reihenfolge aufrufen. */
+static void run_hook_lists(uint32_t idx, const char *field, int with_entry) {
+    lua_State *L = g.L;
+    int i;
+    for (i = 0; i < g.nmods; i++) {
+        LMod *m = &g.mods[i];
+        lua_Integer k, n;
+        if (m->disabled || !push_mod_hooks(m, idx)) continue;
+        if (lua_getfield(L, -1, field) != LUA_TTABLE) {
+            lua_pop(L, 2);
+            continue;
+        }
+        n = (lua_Integer)lua_rawlen(L, -1);
+        for (k = 1; k <= n && !m->disabled; k++) {
+            lua_rawgeti(L, -1, k);
+            lua_rawgeti(L, LUA_REGISTRYINDEX, g.regs_ref);
+            if (with_entry) lua_rawgeti(L, LUA_REGISTRYINDEX, g.entry_ref);
+            if (!call_mod(m, with_entry ? 2 : 1)) break;
+        }
+        lua_pop(L, 2);
+    }
+}
+
+void mlua_hook_before(uint32_t idx, uint32_t addr, uint32_t regs[16]) {
+    int top;
+    if (g.L == NULL) return;
+    top = lua_gettop(g.L);
+    g.cur_regs = regs;
+    g.cur_entry = NULL;
+    g.cur_addr = addr;
+    run_hook_lists(idx, "b", 0);
+    g.cur_regs = NULL;
+    lua_settop(g.L, top);
+}
+
+void mlua_hook_after(uint32_t idx, uint32_t addr, uint32_t regs[16], const uint32_t entry[16]) {
+    int top;
+    if (g.L == NULL) return;
+    top = lua_gettop(g.L);
+    g.cur_regs = regs;
+    g.cur_entry = entry;
+    g.cur_addr = addr;
+    run_hook_lists(idx, "a", 1);
+    g.cur_regs = NULL;
+    g.cur_entry = NULL;
+    lua_settop(g.L, top);
+}
+
+/* Rueckgabe eines replace-Hooks nach regs[ri]: nil = unveraendert,
+ * Ganzzahl (auf 32 Bit maskiert), true/false = 1/0. 0 = ungueltiger Typ. */
+static int replace_result(lua_State *L, int i, uint32_t *regs, int ri) {
+    switch (lua_type(L, i)) {
+        case LUA_TNIL: return 1;
+        case LUA_TBOOLEAN: regs[ri] = (uint32_t)lua_toboolean(L, i); return 1;
+        case LUA_TNUMBER:
+            if (!lua_isinteger(L, i)) {
+                lua_Integer v;
+                if (!lua_numbertointeger(lua_tonumber(L, i), &v)) return 0;
+                regs[ri] = (uint32_t)(uint64_t)v;
+                return 1;
+            }
+            regs[ri] = (uint32_t)(uint64_t)lua_tointeger(L, i);
+            return 1;
+        default: return 0;
+    }
+}
+
+int mlua_hook_replace(uint32_t idx, uint32_t addr, uint32_t regs[16]) {
+    lua_State *L = g.L;
+    LMod *win = NULL;
+    int i, top, done = 0;
+    if (L == NULL) return 0;
+    top = lua_gettop(L);
+    /* hoechste Prioritaet = letzter Mod in Reihenfolge gewinnt */
+    for (i = g.nmods - 1; i >= 0 && win == NULL; i--) {
+        LMod *m = &g.mods[i];
+        if (m->disabled || !push_mod_hooks(m, idx)) continue;
+        if (lua_getfield(L, -1, "r") == LUA_TFUNCTION) win = m;
+        else lua_settop(L, top);
+    }
+    if (win == NULL) return 0;
+    lua_remove(L, -2);                  /* Hook-Tabelle, Funktion bleibt */
+    g.cur_regs = regs;
+    g.cur_entry = NULL;
+    g.cur_addr = addr;
+    lua_rawgeti(L, LUA_REGISTRYINDEX, g.regs_ref);
+    if (call_mod_n(win, 1, 2)) {
+        uint32_t r0 = regs[0], r1 = regs[1];
+        if (replace_result(L, -2, regs, 0) && replace_result(L, -1, regs, 1)) {
+            done = 1;
+        } else {
+            regs[0] = r0;
+            regs[1] = r1;
+            printf("[mod:%s] Fehler: hook.replace 0x%08X: Rueckgabe muss nil, Ganzzahl oder boolean sein\n",
+                   win->name, (unsigned)addr);
+            disable_mod(win);
+        }
+    }
+    g.cur_regs = NULL;
+    lua_settop(L, top);
+    return done;
 }
 
 /* ------------------------------------------------------------------ */
@@ -839,14 +1167,21 @@ void mlua_frame(uint32_t guest_frame, uint64_t guest_ns, const HidRingInput *bas
 
 void mlua_shutdown(void) {
     int i;
-    if (g.L != NULL) lua_close(g.L);
+    if (g.L != NULL) {
+        /* alle Hook-Flags zuruecknehmen */
+        for (i = 0; i < g.nmods; i++) g.mods[i].disabled = 1;
+        for (i = 0; i < g.nmods; i++) hook_update_mod(&g.mods[i]);
+        lua_close(g.L);
+    }
     for (i = 0; i < g.nmods; i++) free(g.mods[i].dir);
     {
         uint64_t budget = g.budget;
         MluaHostOps host = g.host;
+        MluaHookOps hook = g.hook;
         memset(&g, 0, sizeof(g));
         g.budget = budget;
         g.host = host;
+        g.hook = hook;
     }
     g.ov = &g.ov_none;
 }

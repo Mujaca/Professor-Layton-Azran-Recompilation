@@ -63,7 +63,7 @@ def main():
     exe = os.path.join(OUT, "selftrace.exe")
     cmd = [zig, "cc", "-std=c11", "-O1", "-I", os.path.join(runtime, "cpu"),
            HOST, GEN, os.path.join(runtime, "cpu", "arm_cpu.c"),
-           os.path.join(runtime, "cpu", "arm_trace.c"), os.path.join(runtime, "workarounds.c"), "-o", exe]
+           os.path.join(runtime, "cpu", "arm_trace.c"), os.path.join(runtime, "cpu", "arm_hooks.c"), os.path.join(runtime, "workarounds.c"), "-o", exe]
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode != 0:
         print("COMPILE-FEHLER\n", p.stdout, p.stderr)

@@ -9,6 +9,7 @@
 #include "fs_archive.h"
 #include "romfs_overlay.h"
 #include "lua_host.h"
+#include "mod_hooks.h"
 #include "gpu.h"
 #include "gsp_fb.h"
 #include "frame_clock.h"
@@ -5819,7 +5820,9 @@ void hle_init(ArmCpu *c, const char *romfs_dir) {
     if (g_mods_enabled) {
         rfo_init("out/romfs_image.bin", 0x1000, g_mods_dir);
         /* Stufe B: scripts/main.lua je Mod (Hauptchunk + on_load laufen hier,
-         * vor dem ersten Gast-Befehl). */
+         * vor dem ersten Gast-Befehl). Stufe C: Funktions-Hooks (hook.*)
+         * vorher anbinden, der Hauptchunk darf sie schon setzen. */
+        mod_hooks_install();
         mlua_init(g_mods_dir, &g_mods_mem);
     }
     g_log = getenv("HLE_LOG") != NULL;

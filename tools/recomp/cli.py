@@ -496,6 +496,7 @@ def generate(res, path, max_funcs=None, trace=False, data=None):
     out = ["/* generiert vom Recompiler-MVP */", '#include "arm_cpu.h"',
            '#include <stdio.h>']
     out.append('#include "arm_trace.h"')
+    out.append('#include "arm_hooks.h"')
     out.append("")
     for a in all_addrs:
         out.append("void fn_%08X(ArmCpu *c);" % u32(a))
@@ -561,6 +562,25 @@ def generate(res, path, max_funcs=None, trace=False, data=None):
     out.append("}")
     out.append("void arm_call_guest_pub(ArmCpu *c, uint32_t addr) { arm_call_guest(c, addr); }")
     out.append("")
+    # Funktions-Hooks (Modding Stufe C, runtime/cpu/arm_hooks.h): ein Flag-Byte
+    # je Eintrag, Index = Position in g_entries. Jede uebersetzte Funktion
+    # prueft am Anfang ihr Flag; gesetzt wird es nur von der Runtime (Mods).
+    # Generisch: keine Adresse wird hier bevorzugt.
+    out.append("uint8_t arm_hook_flags[%d];" % max(1, n_entries))
+    out.append("const uint32_t arm_hook_count = %du;" % n_entries)
+    out.append("static const uint8_t g_hookable[%d] = {" % max(1, n_entries))
+    hookable = [1 if a in generated else 0 for a in all_addrs] or [0]
+    for i in range(0, len(hookable), 32):
+        out.append("    " + ",".join(str(v) for v in hookable[i:i + 32]) + ",")
+    out.append("};")
+    out.append("int arm_hook_info(uint32_t idx, uint32_t *addr) {")
+    out.append("    if (idx >= arm_hook_count) return 0;")
+    out.append("    *addr = g_entries[idx].addr;")
+    out.append("    return g_hookable[idx];")
+    out.append("}")
+    out.append("void arm_hook_call(ArmCpu *c, uint32_t idx) { g_entries[idx].fn(c); }")
+    out.append("")
+    hook_idx = {a: i for i, a in enumerate(all_addrs)}
 
     n_arm = 0
     n_thumb = 0
@@ -583,6 +603,10 @@ def generate(res, path, max_funcs=None, trace=False, data=None):
         if has_indirect_pc(fn):
             em.pc_targets = set(i.address for b in fn.blocks for i in b.insns)
         out.append("void fn_%08X(ArmCpu *c) {" % u32(fn.addr))
+        # Hook-Pruefung vor dem ersten Block: zaehlt keinen Gast-Block
+        # (arm_trace_block), ohne Hook ein Byte-Load und ein Sprung.
+        out.append("  if (arm_hook_flags[%du] && arm_hook_enter(c, %du)) return;"
+                   % (hook_idx[fn.addr], hook_idx[fn.addr]))
         _entry = fn.addr if any(b.addr == fn.addr for b in fn.blocks) else fn.blocks[0].addr
         out.append("  goto %s;" % em.label(_entry))
         labeled = set()

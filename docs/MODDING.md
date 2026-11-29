@@ -201,7 +201,7 @@ unberuehrt.
 | `mem.write_u8/u16/u32/f32(addr, v)` | schreiben (`arm_mem_write`, Wert auf die Breite maskiert) |
 | `input.get()` | `{a, b, x, y, l, r, start, select, up, down, left, right, circle_x, circle_y, touch, touch_x, touch_y}` so, wie das Spiel sie bis zum naechsten VBlank sieht (Host-Eingabe + `--press` + bisherige `input.set`) |
 | `input.set{...}` | dieselben Felder ueberschreiben, nur bis zum naechsten VBlank (nur in `on_frame`); Tasten `true/false`, `circle_*` -156..156, `touch_x` 0..319, `touch_y` 0..239 (geklemmt); spaetere (hoehere) Mods gewinnen je Feld |
-| `host.mouse()` | `{x, y, inside_touch, down, over_window}`: Zeiger in Touchscreen-Pixeln, auch ohne Klick, einfaches und geteiltes Layout |
+| `host.mouse()` | `{x, y, inside_touch, down, over_window, top_x, top_y, inside_top}`: Zeiger in Touchscreen-Pixeln, auch ohne Klick, einfaches und geteiltes Layout; `top_x/top_y` dieselbe Stelle in Pixeln des oberen Bildschirms (seit Stufe C) |
 | `host.key(name)` | Host-Taste gedrueckt? Namen wie in `port.ini` (`"F5"`, `"A"`, `"SPACE"`, `"0x41"`); nur lesend, die Taste wirkt weiter normal |
 | `host.set_cursor(m)` | `"arrow"`, `"hidden"`, `"crosshair"`: Zeiger ueber den Spielfenstern |
 | `guest.frame()`, `guest.vblank()`, `guest.time_ns()` | Gast-Frame, VBlank-Zaehler (ab 1), Gastzeit seit Start (virtuell mit `--deterministic`) |
@@ -276,11 +276,162 @@ Gate-Test mit synthetischen Skripten: `tests/lua_host_test.py`.
   `hook.replace(addr, fn)`; Register über `regs.r0` … Hooks laufen im
   Gast-Thread mit Staffelstab.
 
+### Stand Stufe C (Branch mod-hooks)
+
+**Codegen** (`tools/recomp/cli.py`, generisch). Der generierte Code
+bekommt eine Flag-Tabelle `uint8_t arm_hook_flags[N]` (ein Byte je Eintrag
+von `g_entries`, N = 13707), `arm_hook_count`, `arm_hook_info(idx, &addr)`
+(Adresse, uebersetzt ja/nein) und `arm_hook_call(c, idx)`. Jede uebersetzte
+Funktion beginnt mit
+
+```c
+void fn_XXXXXXXX(ArmCpu *c) {
+  if (arm_hook_flags[idx] && arm_hook_enter(c, idx)) return;
+  goto L_XXXXXXXX;
+```
+
+Die Pruefung steht vor dem ersten Block, zaehlt also keinen Gast-Block
+(`arm_trace_block`, virtuelle Zeit). Ohne Hooks: ein Byte-Load und ein nicht
+genommener Sprung je Aufruf.
+
+**After-Hooks ohne Pruefung an jedem `return`.** `arm_hook_enter`
+(`runtime/cpu/arm_hooks.c`) ruft die before-Hooks; gibt es keine after-/
+replace-Hooks, liefert es 0 und der Rumpf laeuft inline weiter. Sonst
+sichert es die Register (`entry`) und ruft den Rumpf selbst auf
+(`arm_hook_call`); eine thread-lokale Markierung laesst genau diesen einen
+erneuten Eintritt ohne Hooks durch (rekursive Aufrufe im Rumpf werden wieder
+gehookt). Danach laufen die after-Hooks, und `arm_hook_enter` liefert 1: die
+aeussere `fn_XXXXXXXX` kehrt sofort zurueck. Ein replace-Hook ersetzt den
+Rumpf und endet wie `bx lr` (`c->t`/`c->r[15]` aus LR; SP unveraendert, der
+Aufrufer stellt SP nach jedem Aufruf ohnehin per `arm_restore_sp` her).
+Lehnt der replace-Hook ab (Fehler), laeuft der Rumpf.
+
+**Schichten.** `runtime/cpu/arm_hooks.c` kennt nur Rueckrufe
+(`ArmHookOps`), `runtime/modding/lua_host.c` nur eine Such-/Flag-Schnittstelle
+(`MluaHookOps`, ohne Gast testbar); `runtime/modding/mod_hooks.c` verbindet
+beide (`mod_hooks_install()` in `hle_init` vor `mlua_init`).
+
+**Lua-API** (je Mod):
+
+| Funktion | Bedeutung |
+|---|---|
+| `hook.before(addr, fn)` | `fn(regs)` vor dem Rumpf; Argumente in `regs.r0..r3` aendern |
+| `hook.after(addr, fn)` | `fn(regs, entry)` nach dem Rumpf; `regs.r0/r1` = Ergebnis (aenderbar), `entry` = Register beim Eintritt in den Rumpf (nach den before-Hooks), nur lesend |
+| `hook.replace(addr, fn)` | `fn(regs)` statt des Rumpfs; Rueckgabe `r0[, r1]`: Ganzzahl (auf 32 Bit maskiert), `true/false` = 1/0, `nil` = Register unveraendert |
+| `regs.r0`..`regs.r15`, `regs.sp`, `regs.lr`, `regs.pc` | lesen (0..0xFFFFFFFF), schreiben (Ganzzahl, maskiert) ausser `pc`/`r15` (= Funktionsanfang, nur lesend); nur innerhalb des Hooks gueltig |
+
+`addr` muss ein Funktionsanfang sein (Bit 0 = Thumb wird ignoriert), sonst
+Lua-Fehler mit dem naechsten Funktionsanfang davor als Hinweis
+(`0x... ist kein Funktionsanfang (naechster davor: 0x..., +0x...)`); nicht
+uebersetzte Eintraege (Stubs) ebenso. Reihenfolge: before/after aller Mods
+in Mod-Reihenfolge (`priority` aufsteigend); beim replace gewinnt die hoehere
+Prioritaet, der Konflikt steht im Log. Hooks duerfen ueberall registriert
+werden (Hauptchunk, `on_load`, `on_frame`, in Hooks) und gelten dauerhaft.
+
+**Ausfuehrung.** Hooks laufen auf dem Host-Thread des aufrufenden
+Gast-Threads, also auf dem Stabhalter, nie parallel; `mem.*` ist dort
+sicher. Gleiche Sandbox, gleiches Instruktionsbudget je Hook-Aufruf, gleiche
+Fehler-Isolation wie Stufe B: ein Fehler (auch falscher Rueckgabetyp beim
+replace) deaktiviert den Mod, seine Hooks fallen weg (Flags neu berechnet),
+der Rumpf laeuft. `input.set` bleibt `on_frame` vorbehalten.
+
+**Determinismus.** Lua fuehrt keine Gast-Bloecke aus; before/after-Hooks
+veraendern die virtuelle Zeit nicht. Ein replace-Hook laesst die Bloecke des
+Rumpfs aus und verschiebt damit die virtuelle Zeit (wie der Befund aus
+Stufe A: Zeit haengt an ausgefuehrten Bloecken) - Bildvergleiche dann gegen
+einen Kontroll-Mod mit demselben Hook.
+
+**Nachweis ohne Mods.** `gen_boot.c` neu erzeugt (13594 Funktionen mit
+Pruefung, 13707 Eintraege); ohne die Hook-Zeilen ist der Generator-Ausgang
+bytegleich zu master (sha256 des master-Laufs = `build/gen_boot.c` vorher).
+Szene `froenborg --every 50` (`--no-mods`): 89/89 Bilder bytegleich zu
+master. Kosten (deterministisch, `froenborg` bis g4450, HW, je 3 Laeufe
+abwechselnd, Rechner mit einem zweiten Agentenprozess belastet): master
+67,9 / 70,3 / 100,9 s (Ausreisser durch Fremdlast), Hooks 66,5 / 69,5 /
+65,4 s; `[perf]` 3,6-3,8 Mio. Bloecke/s in beiden. Kein messbarer
+Unterschied. Gate `tools/check.py` gruen, Frontier 10/10 wie master.
+
+**Tests im Gate (synthetisch, ohne Spieldaten).** `tests/mvp_selftest.py`
+(`hook_tests`: Codegen, `arm_hook_enter` mit C-Rueckrufen, einmal
+durchgehend mit Lua) und `tests/lua_host_test.py` (Lua-API auf einer
+falschen Funktionstabelle).
+
 ## Beispiel-Mods (QoL)
 
 * **Lupe folgt der Maus:** Lupenmodus erkennen (Hook oder Speicherwert),
   Lupe auf `host.mouse()` setzen, Klick = kurzes Antippen, Systemzeiger nur
   in diesem Modus ausblenden. Adressen stehen nur im Mod.
+
+### Beispiel-Mod Lupe (`mods-examples/magnifier-mouse`, Branch mod-hooks)
+
+**Verhalten des Spiels (deterministisch belegt, Szene `lupe` in
+`tools/scene.py`: Continue Slot 1, Dialoge weitertippen, Lupensymbol
+(295,20) bei g7200).** Im Lupenmodus steht die Lupe auf dem *oberen*
+Bildschirm (Start 200/120). Der Touchscreen wirkt wie ein Touchpad:
+Wischen verschiebt die Lupe relativ (1 Touch-Pixel ~1,2 Pixel waagrecht,
+~2 Pixel senkrecht), sie bleibt in etwa x 21..379, y 50..219, am Rand
+schwenkt das Spiel die Kamera. Ein kurzes Antippen (3 Spielframes, ohne
+Bewegung) untersucht; Loslassen nach dem Wischen untersucht nicht (Lupe
+blieb ueber einer Stelle orange). B, X, Y, L, R und Tipps in Ecken beenden
+den Modus nicht.
+
+**Befund (wie gefunden).** (1) Speichersuche aus Lua (f32 190..210 /
+110..130 im belegten Heap, vor/nach einem Wischen): Kandidaten nur in einem
+Szenenknoten (Matrix-Translation, Positionskomponente) und GPU-Kopien. (2)
+before-Hooks auf allen 13594 Funktionen (Stufe C), die bei Aenderung der
+Werte die letzten Eintritte loggen: geschrieben wird ueber
+`0x0027E7E8` (Knoten-Position setzen, Komponente `+0x34C`, Werte bei
+`+0x364/+0x368`), aufgerufen von der Skript-Native `0x00186400` (Native-ID
+0x1479, Tabelle bei `0x003870F8`). Die Lupe wird also vom Spielskript
+gesteuert; die Native bekommt den Knoten als Schluessel (Namens-Hash).
+(3) after-Hook auf `0x002606A4` (Schluessel aus Skriptargument): die Lupe
+hat den Schluessel `0x81FBB1B2`; nur im Lupenmodus ruft das Skript in
+jedem Spielframe die Native `0x00177370` mit diesem Schluessel auf (andere
+Szenen nutzen denselben Namen nur mit anderen Natives). Nach dem
+Untersuchen (Dialog) endet der Aufruf sofort.
+
+**Mod.** Ein after-Hook auf `0x0027E7F8` (Knoten nach Schluessel suchen)
+mit Ruecksprung `0x001773A8` und Schluessel `0x81FBB1B2` liefert je
+Spielframe den Lupen-Knoten = "Modus aktiv" (bis 2 Spielframes alt). Die
+Position wird nur gelesen (`+0x364/+0x368`). Bewegt wird ausschliesslich
+ueber `input.set`: geschlossener Regelkreis (Wischen von 160/120 aus,
+Schritt proportional zur Abweichung zur Maus ueber dem oberen Bildschirm,
+`host.mouse().top_x/top_y`), jedes Wischen mindestens 12 Spielframes,
+Loslassen nach 8 Spielframes am Ziel oder am Rand des Wischbereichs;
+Linksklick ueber dem oberen Bildschirm = Antippen 160/120 fuer 3
+Spielframes. Kein Gastspeicher wird geschrieben. Zeiger ausgeblendet nur
+im Modus ueber dem oberen Bildschirm.
+
+**Nachweis (deterministisch, Testpfad statt Maus).**
+`test/testpath.lua` nach `scripts/` kopiert ersetzt `host.mouse()` durch
+einen Skriptpfad und loggt die Lupenposition:
+
+```
+mkdir scratch\mods-lupe; xcopy /E /I mods-examples\magnifier-mouse scratch\mods-lupe\magnifier-mouse
+copy mods-examples\magnifier-mouse	est	estpath.lua scratch\mods-lupe\magnifier-mouse\scriptspython tools/scene.py lupe --target 7560 --every 2 --every-from 7200 --mods scratch/mods-lupe --tag mod
+```
+
+Ergebnis: Modus erkannt ab g7218; Maus 300/180 -> Lupe nach 15 Spielframes
+299/179; Maus 190/100 -> 191/101 nach 12 Spielframes, Lupe dort orange
+(Untersuchungsstelle) ab g7314, Wischen bei g7328 losgelassen, Lupe bleibt
+bis zum Klick orange (g7328-7378, kein ungewolltes Antippen); Klick bei
+g7380 -> das Spiel untersucht ("This must be the dashboard ..."), der Mod
+meldet "Lupenmodus aus" bei g7387 und setzt waehrend des Dialogs keine
+Eingabe. Ohne Mod gegen mit Mod (`--every 50` bis g7550, Testpfad): 144/151
+Bilder bytegleich; alle Bilder bis g7200 (vor dem Lupenmodus, trotz
+registriertem Hook) gleich, erste Abweichung g7250 (Lupe faehrt zur Maus).
+
+**Echtzeit (manuell, Nutzer).** `xcopy /E /I mods-examples\magnifier-mouse
+mods\magnifier-mouse`, `out\port.exe --mods`, Spielstand bis zum Lupenmodus
+(Lupensymbol oben rechts auf dem Touchscreen antippen). Erwartet: Zeiger ueber dem
+oberen Bildschirm unsichtbar, Lupe folgt der Maus (ohne Klick), am Rand
+schwenkt die Kamera, Linksklick untersucht; ueber dem Touchscreen und
+ausserhalb des Modus normaler Zeiger, Klicks wirken dort wie bisher.
+
+Offen: nur im ersten Lupenmodus (Luftschiff) erprobt; dass andere Raeume
+dieselbe Native/denselben Knotennamen nutzen, ist plausibel (ein Skript),
+aber nicht belegt. Regelparameter fuer 30 Spiel-fps gemessen; laeuft das
+Spiel in Echtzeit langsamer, bewegt sich die Lupe entsprechend langsamer.
 
 ## Reihenfolge
 
