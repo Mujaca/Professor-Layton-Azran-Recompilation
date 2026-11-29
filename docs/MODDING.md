@@ -415,7 +415,7 @@ Ergebnis: Modus erkannt ab g7218; Maus 300/180 -> Lupe nach 15 Spielframes
 299/179; Maus 190/100 -> 191/101 nach 12 Spielframes, Lupe dort orange
 (Untersuchungsstelle) ab g7314, Wischen bei g7328 losgelassen, Lupe bleibt
 bis zum Klick orange (g7328-7378, kein ungewolltes Antippen); Klick bei
-g7380 -> das Spiel untersucht ("This must be the dashboard ..."), der Mod
+g7380 -> das Spiel untersucht (Dialog zum Hotspot erscheint), der Mod
 meldet "Lupenmodus aus" bei g7387 und setzt waehrend des Dialogs keine
 Eingabe. Ohne Mod gegen mit Mod (`--every 50` bis g7550, Testpfad): 144/151
 Bilder bytegleich; alle Bilder bis g7200 (vor dem Lupenmodus, trotz
