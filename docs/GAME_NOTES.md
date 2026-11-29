@@ -550,3 +550,13 @@ dann ac:u `ConnectAsync`. Ohne Netz: `GetConnectResult` Fehler, ac
 danach DSP-Komponente neu laden und die eigene Meldung "An error has
 occurred." mit OK!. Das Datum oben (01/01/1900) zeigt das Spiel schon vor dem
 Download (keine Daten vorhanden).
+
+## Lupenmodus (Untersuchung)
+
+Lupe auf dem oberen Bildschirm, vom Spielskript gesteuert (Touchscreen =
+Touchpad, kurzes Antippen untersucht). Knoten-Schluessel `0x81FBB1B2`,
+Position f32 bei Knoten `+0x364/+0x368`, je Spielframe Native `0x00177370`
+mit diesem Schluessel (Knotensuche `0x0027E7F8`, Ruecksprung
+`0x001773A8`); Position setzen ueber Native `0x00186400` ->
+`0x0027E7E8`. Befund und Nachweis: docs/MODDING.md, "Beispiel-Mod Lupe";
+genutzt in `mods-examples/magnifier-mouse`.
