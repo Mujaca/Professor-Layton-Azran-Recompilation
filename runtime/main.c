@@ -59,6 +59,29 @@
 void fn_00100000(ArmCpu *c);
 
 static unsigned char *g_mem = NULL;
+
+/* Gastspeicher als Abschnitt mit zwei Ansichten (Arbeitspaket 10): g_mem ist
+ * die Ansicht fuer Gast und Runtime, die zweite benutzt nur der
+ * HW-Renderer, um zurueckgelesene GPU-Ergebnisse zu schreiben, waehrend die
+ * Seiten von g_mem noch geschuetzt sind (runtime/gpu/hw_d3d11.c
+ * "Veroeffentlichen"). Beide sind mit Nullen gefuellt wie calloc. Schlaegt
+ * das fehl, bleibt calloc ohne Zweitansicht (Rueckschreiben sofort). */
+static unsigned char *guest_mem_alloc(void) {
+    HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_COMMIT,
+                                    0, MEM_SIZE, NULL);
+    if (sec != NULL) {
+        unsigned char *a = (unsigned char *)MapViewOfFile(sec, FILE_MAP_ALL_ACCESS, 0, 0, MEM_SIZE);
+        unsigned char *b = (unsigned char *)MapViewOfFile(sec, FILE_MAP_ALL_ACCESS, 0, 0, MEM_SIZE);
+        CloseHandle(sec);       /* die Ansichten halten den Abschnitt */
+        if (a != NULL && b != NULL) {
+            gpu_pica_set_guest_alias(a, b, MEM_SIZE);
+            return a;
+        }
+        if (a) UnmapViewOfFile(a);
+        if (b) UnmapViewOfFile(b);
+    }
+    return (unsigned char *)calloc(1, MEM_SIZE);
+}
 static ArmCpu g_cpu;
 static volatile int g_halt = 0;
 static unsigned char g_rgb[FB_W * FB_H * 3];
@@ -357,7 +380,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    g_mem = (unsigned char *)calloc(1, MEM_SIZE);
+    g_mem = guest_mem_alloc();
     if (!g_mem) return fatal(2, "kein Speicher");
     {
         FILE *f = fopen("out/exefs/code_decomp.bin", "rb");
@@ -578,7 +601,8 @@ int main(int argc, char **argv) {
         if (vd != NULL && *vd != 0) {
             FILE *f = fopen(vd, "wb");
             if (f != NULL) {
-                fwrite(g_mem + 0x1F000000u, 1, 0x600000u, f);
+                fwrite(gpu_pica_guest_access(g_mem + 0x1F000000u, 0x600000u, 0, "vram_dump"),
+                       1, 0x600000u, f);
                 fclose(f);
                 printf("VRAM-Dump: %s (0x600000 Byte)\n", vd);
             }

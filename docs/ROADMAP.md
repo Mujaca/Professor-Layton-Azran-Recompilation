@@ -188,7 +188,22 @@ Ab M4 sind Bildvergleiche zulässig, vorher nicht.
     ~1 ms bevor ihr Ergebnis im Gastspeicher steht (Korrektheit). Native
     Bilder muessen bitgleich zu master bleiben; Wartezeit (`rueck_ms`) und
     Gast-fps vorher/nachher messen. Zielwerte legt der Mensch fest.
-    Stand 2026-11-30: begonnen, Branch readback.
+    Stand 2026-11-30 (Branch readback, nicht in master): umgesetzt.
+    Listenende und P3D veroeffentlichen nur (GPU-Kopie in Staging,
+    Seitenschutz auf den Gastbytes), gelesen wird beim ersten Zugriff
+    (gemeldete Verbraucher oder Zugriffsverletzung, Vorbild Azahars
+    RasterizerCachedMemory/FlushRegion); MemoryFill ueber ein ganzes Ziel
+    verwirft ohne Lesen; P3D erst nach dem Veroeffentlichen. Messung: im
+    3D-Dialog brauchte nur der CPU-DisplayTransfer das Bildschirmziel und
+    eine ueberlappende Textur das Figurenziel, Gastcode las nie ein Ziel.
+    Native Bilder bitgleich zu master (froenborg 89/89 Skala 1 und 3, hd,
+    Software-Renderer, Raetsel-Lauf), M9-Werte damit unveraendert,
+    `--repro` gleich. Echtzeit 3D-Dialog `rueck_ms` je 5 s Skala 1
+    351-539 -> 136-154, Skala 3 582-599 -> 335-364, GX je Gast-Frame
+    -2,5 bis -5 ms, Gast-fps 29,9 wie master. Rest-Wartezeit:
+    DisplayTransfer und Textur je Halbbild (docs/GAME_NOTES.md "Ruecklesen
+    bei Bedarf"); Einbrueche durch Leistungsstufenwechsel hier nicht gezielt
+    reproduziert.
 11. **Weitere offene Themen** (Sammelliste 2026-11-30, nicht begonnen):
     scharfe Schrift per Texturersatz (Mod-Stufe, siehe 5), `draw.*` fuer
     Lua, RomFS-Mods mit laengeren Texten/neuen Archiv-Eintraegen,

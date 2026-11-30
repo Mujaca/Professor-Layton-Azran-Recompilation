@@ -2832,9 +2832,14 @@ static void file_command(Ipc *r, uint32_t *p) {
             if (f->exefs && offset != 0) rres = FS_RESULT_UNSUPPORTED_OPEN_FLAGS;
             else if (f->exefs && length != f->size) rres = 0xE0C046F9u; /* IncorrectExeFSReadSize */
             if (rres == 0 && addr && length) {
+                /* Arbeitspaket 10: fread schreibt im Kernelmodus; noch nicht
+                   zurueckgelesene GPU-Ergebnisse (geschuetzte Seiten) dort
+                   zuerst in den Gast. */
+                uint8_t *dp = gpu_pica_guest_access(g_cur_mem + (addr & 0x1FFFFFFFu), length, 2,
+                                                    "datei_lesen");
                 if (f->virt) {
                     /* Virtuelles RomFS (Mods): Stream-Offset = Level-3-Offset. */
-                    done = (uint32_t)rfo_read(offset, g_cur_mem + (addr & 0x1FFFFFFFu), length);
+                    done = (uint32_t)rfo_read(offset, dp, length);
                 } else if (f->fp) {
                     /* Das SelfNCCH-Image enthaelt ein 0x1000-Byte-IVFC-Praefix.
                        Die Engine parst die RomFS-Metadaten aber ab Offset 0
@@ -2845,12 +2850,12 @@ static void file_command(Ipc *r, uint32_t *p) {
                         foff += 0x1000;
                     }
                     fseek(f->fp, foff, SEEK_SET);
-                    done = (uint32_t)fread(g_cur_mem + (addr & 0x1FFFFFFFu), 1, length, f->fp);
+                    done = (uint32_t)fread(dp, 1, length, f->fp);
                 } else {
                     /* Synthetische Datei: Nullen liefern (SDK prueft >0 Bytes) */
                     uint32_t avail = (offset < f->size) ? (uint32_t)(f->size - offset) : 0;
                     done = length < avail ? length : avail;
-                    if (done) memset(g_cur_mem + (addr & 0x1FFFFFFFu), 0, done);
+                    if (done) memset(dp, 0, done);
                 }
             }
             if (g_log) printf("[file] Read %s off=0x%llX len=0x%X p0=%08X addr=%08X -> %u\n",
@@ -2905,8 +2910,10 @@ static void file_command(Ipc *r, uint32_t *p) {
             if (addr && length) {
                 if (f->fp == NULL) f->fp = fopen(f->path, "w+b");
                 if (f->fp) {
+                    uint8_t *sp = gpu_pica_guest_access(g_cur_mem + (addr & 0x1FFFFFFFu), length,
+                                                        0, "datei_schreiben");
                     fseek(f->fp, (long)offset, SEEK_SET);
-                    done = (uint32_t)fwrite(g_cur_mem + (addr & 0x1FFFFFFFu), 1, length, f->fp);
+                    done = (uint32_t)fwrite(sp, 1, length, f->fp);
                     fflush(f->fp);
                     if (offset + done > f->size) f->size = (uint32_t)(offset + done);
                 }
@@ -4364,7 +4371,10 @@ static void gx_exec(const GxOp *op) {
                 if (sz != 0u && sz <= 0x08000000u &&
                     (uint64_t)s0 + sz <= c->mem_size &&
                     (uint64_t)s1 + sz <= c->mem_size) {
-                    memmove(c->mem + s1, c->mem + s0, sz);
+                    /* Azahar: FlushRegion(Quelle), Invalidate(Ziel). */
+                    uint8_t *ps = gpu_pica_guest_access(c->mem + s0, sz, 0, "dma_quelle");
+                    uint8_t *pd = gpu_pica_guest_access(c->mem + s1, sz, 2, "dma_ziel");
+                    memmove(pd, ps, sz);
                     /* DMA schreibt Gastbytes: Texturen im Zielbereich muessen
                        beim naechsten Draw neu geprueft werden. */
                     gpu_pica_invalidate_tex_range(s1, sz);
@@ -5097,6 +5107,10 @@ static void y2r_command(Ipc *r, uint32_t *p) {
                 uint32_t a_v = g_y2r.src_v.address;
                 uint32_t a_dst = g_y2r.dst.address;
                 if (g_y2r_dump_dir[0] != '\0') y2r_dump_inputs(&mem, &g_y2r);
+                /* Arbeitspaket 10: Ausgabebereich vor dem Schreiben melden
+                   (ausstehende GPU-Ergebnisse dort zuerst in den Gast). */
+                gpu_pica_guest_access(g_cur_mem + (a_dst & 0x1FFFFFFFu),
+                                      g_y2r.dst.image_size, 2, "y2r_ziel");
                 conv = y2r_perform_conversion(&mem, &g_y2r);
                 if (getenv("HLE_Y2R_LOG")) {
                     /* Nur lesend: Mittelwerte der ersten 4096 Y-Bytes, der
@@ -5143,7 +5157,7 @@ static void y2r_command(Ipc *r, uint32_t *p) {
                        auf dem alten D3D-Stand). */
                     gpu_cs_enter();   /* nicht parallel zu einer laufenden Liste */
                     gpu_pica_invalidate_guest();
-                    gpu_pica_invalidate_tex_range(g_y2r.dst.address & 0x1FFFFFFFu,
+                    gpu_pica_invalidate_tex_range(a_dst & 0x1FFFFFFFu,
                                                   g_y2r.dst.image_size);
                     gpu_cs_leave();
                 }

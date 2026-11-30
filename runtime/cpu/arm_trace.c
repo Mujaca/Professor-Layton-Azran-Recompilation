@@ -665,7 +665,18 @@ void arm_trace_block(ArmCpu *c, uint32_t pc, uint32_t thumb) {
                     FILE *f;
                     snprintf(path, sizeof(path), "out/watchdump_%08lX.bin", dump_a[k]);
                     f = fopen(path, "wb");
-                    if (f && a + dump_s[k] <= c->mem_size) fwrite(c->mem + a, 1, dump_s[k], f);
+                    if (f && a + dump_s[k] <= c->mem_size) {
+                        /* Erst per memcpy kopieren: fwrite liest im Kernelmodus
+                           und scheiterte an Seiten, die der HW-Renderer fuer
+                           ausstehende Ergebnisse schuetzt (memcpy loest dort
+                           das Ruecklesen aus, runtime/gpu/hw_d3d11.c). */
+                        unsigned char *buf = (unsigned char *)malloc(dump_s[k] ? dump_s[k] : 1u);
+                        if (buf) {
+                            memcpy(buf, c->mem + a, dump_s[k]);
+                            fwrite(buf, 1, dump_s[k], f);
+                            free(buf);
+                        }
+                    }
                     if (f) fclose(f);
                     fprintf(stderr, "[watchdump] %s\n", path);
                 }

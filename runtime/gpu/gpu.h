@@ -1,6 +1,7 @@
 #ifndef GPU_H
 #define GPU_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include "arm_cpu.h"
 
@@ -76,6 +77,17 @@ void gpu_pica_texture_stats(unsigned long long *uploads, unsigned long long *dec
 /* Ausstehende Hardware-Ergebnisse ins Gast-VRAM schreiben (vor einer
  * Gast-Schreiboperation bzw. am Ende einer Kommandoliste). */
 void gpu_pica_flush_guest(void);
+/* Arbeitspaket 10 (runtime/gpu/hw_d3d11.c "Veroeffentlichen"): der
+ * Aufrufer greift gleich auf die Gastbytes [p, p+len) zu (Host-Zeiger in den
+ * Gastspeicher). Noch nicht zurueckgelesene GPU-Ergebnisse dort werden vorher
+ * geschrieben (mode 0 lesen, mode 2 teilweise schreiben) bzw. bei
+ * vollstaendigem Ueberschreiben verworfen (mode 1). Pflicht fuer Zugriffe im Kernelmodus (ReadFile/WriteFile in den
+ * Gastspeicher), die keinen Seitenschutz-Fehler ausloesen. why: Diagnose.
+ * Rueckgabe: Zeiger, ueber den der Aufrufer zugreift (Zweitansicht). */
+unsigned char *gpu_pica_guest_access(const unsigned char *p, uint32_t len, int mode,
+                                     const char *why);
+/* Zweitansicht des Gastspeichers (dieselben Seiten unter alias). */
+void gpu_pica_set_guest_alias(unsigned char *base, unsigned char *alias, size_t size);
 /* Texturgeneration erhoehen (Render-to-Texture: HW- oder SW-Draw hat das
  * Farbziel im Gastspeicher veraendert). */
 void gpu_pica_bump_tex_generation(void);
