@@ -576,9 +576,11 @@ Befehlszeit bzw. Worker-Zyklen je Gast-Frame, `HLE_GXSTAT`):
 | Zielwechsel legt alle D3D-Ziele neu an: Zielcache | 102,5 -> 101,9 MZyklen; `behalten=0` (MemoryFill loescht die Ziele je Halbbild) | uebernommen (spart Anlegen) |
 | Laden/Rueckschreiben pixelweise: Kachel-Schnellweg RGBA8/D16/D24S8; Oberflaechen-Pflege nur fuer Bildschirmziele (bisher bei Skala 3 je Laden des Figurenziels Farb-, Tiefen- und 8 Stencil-Durchgaenge in 1536x2400 plus Hashes) | GX 30,4 -> 28,2 ms/Frame (Skala 3) | uebernommen (bitgleich, hd-Bilder auch) |
 | Raster-Pool-Uebergabe mit aktivem Warten statt Ereignis (Weckzeit) | GX 28,1 -> 28,0 ms/Frame, mehr CPU | verworfen |
+| MemoryFill (je Halbbild mehrere MB) Element fuer Element: Muster einmal schreiben, verdoppelnd kopieren | 97,1 -> 93,0 MZyklen/Frame, GX 28,3 -> 27,2 ms/Frame | uebernommen (gleiche Bytes) |
 
 Ergebnis deterministisch (Dialog, GX-Befehlszeit je Gast-Frame): Skala 1
-27,2 ms, Skala 3 28,1 ms (master Skala 3: 34-39 ms). Die interne
+27,2 ms, Skala 3 28,1 ms vor bzw. 27,2 ms nach dem MemoryFill-Schnellweg
+(master Skala 3: 34-39 ms). Die interne
 Aufloesung kostet damit noch ~1 ms je Gast-Frame; die Grundlast (~27 ms
 Vertex-Shading, Clipping, Ueberlappungspruefung, D3D-Aufrufe, Laden und
 Rueckschreiben der Ziele) liegt knapp unter der 33-ms-Schwelle.

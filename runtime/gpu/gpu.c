@@ -5391,22 +5391,27 @@ static void p_mem_fill(ArmCpu *c, uint32_t start, uint32_t end,
 {
     /* Der Port legt Gastadressen unter (addr & 0x1FFFFFFF) im Hostpuffer ab
        (wie arm_mem_read/write und p_read32). */
-    uint64_t so = start & 0x1FFFFFFFu, eo = end & 0x1FFFFFFFu, off;
+    uint64_t so = start & 0x1FFFFFFFu, eo = end & 0x1FFFFFFFu;
+    uint32_t bpp = (control & 0x200u) ? 4u : (control & 0x100u) ? 3u : 2u;
+    uint64_t n, done;
+    unsigned char pat[4];
 
     if (start == 0u || so >= eo || eo > c->mem_size) return;
-    if (control & 0x200u) {
-        for (off = so; off + 4u <= eo; off += 4u)
-            memcpy(c->mem + off, &value, 4);
-    } else if (control & 0x100u) {
-        for (off = so; off + 3u <= eo; off += 3u) {
-            c->mem[off] = (uint8_t)(value & 0xFFu);
-            c->mem[off + 1u] = (uint8_t)((value >> 8) & 0xFFu);
-            c->mem[off + 2u] = (uint8_t)((value >> 16) & 0xFFu);
-        }
-    } else {
-        uint16_t v16 = (uint16_t)(value & 0xFFFFu);
-        for (off = so; off + 2u <= eo; off += 2u)
-            memcpy(c->mem + off, &v16, 2);
+    /* Ganze Elemente wie die fruehere Schleife (kein angeschnittenes Ende);
+       Muster einmal schreiben und dann verdoppelnd kopieren (Arbeitspaket 8:
+       das Spiel loescht im 3D-Dialog je Halbbild mehrere MB). Alle
+       Kopierlaengen sind Vielfache von bpp, die Bytes also dieselben. */
+    n = (eo - so) / bpp * bpp;
+    if (n == 0u) return;
+    pat[0] = (uint8_t)(value & 0xFFu);
+    pat[1] = (uint8_t)((value >> 8) & 0xFFu);
+    pat[2] = (uint8_t)((value >> 16) & 0xFFu);
+    pat[3] = (uint8_t)((value >> 24) & 0xFFu);
+    memcpy(c->mem + so, pat, bpp);
+    for (done = bpp; done < n; ) {
+        uint64_t k = done < n - done ? done : n - done;
+        memcpy(c->mem + so + done, c->mem + so, (size_t)k);
+        done += k;
     }
 }
 
