@@ -129,6 +129,27 @@ void gpu_pica_flush_guest(void)
     if (g_hw_render) hw_flush_to_guest();
 }
 
+unsigned char *gpu_pica_guest_access(const unsigned char *p, uint32_t len, int mode,
+                                     const char *why)
+{
+    if (g_hw_render) return hw_guest_access(p, len, mode, why);
+    return (unsigned char *)p;
+}
+
+/* Zugriffsbasis der GX-Operationen (MemoryFill, Transfers): die
+ * Zweitansicht des Gastspeichers. Die Bereiche sind vorher per
+ * gpu_pica_guest_access gemeldet; Seiten, die nur ein Nachbarziel mit
+ * ausstehendem Ergebnis teilt, loesen so keinen Fehler aus. */
+static uint8_t *p_view(ArmCpu *c)
+{
+    return g_hw_render ? (uint8_t *)hw_guest_access(c->mem, 0, 0, NULL) : c->mem;
+}
+
+void gpu_pica_set_guest_alias(unsigned char *base, unsigned char *alias, size_t size)
+{
+    hw_set_guest_alias(base, alias, size);
+}
+
 /* ================= echte PICA200-Kommandoliste =================
  * Format (Azahar pica_core.cpp, ProcessCmdList/WriteInternalReg): Strom aus
  * Paaren
@@ -4969,6 +4990,11 @@ static void p_write_reg(ArmCpu *c, uint32_t id, uint32_t value, uint32_t mask,
            irq_autostop endet die Liste hier (irq_autostop ist ein ganzer u32,
            nicht nur Bit0). */
         if (p_any_byte_match(p_regs[0x010], p_regs[0x020])) {
+            /* Arbeitspaket 10: P3D meldet "alles bisher Gezeichnete ist
+               fertig". Erst veroeffentlichen, dann melden: jeder Zugriff
+               nach dem Interrupt sieht das Ergebnis (frueher kam P3D ~1 ms
+               vor dem Rueckschreiben am Listenende). */
+            if (g_hw_render) hw_publish();
             if (p_irq_handler) p_irq_handler(5);
             if (p_regs[0x034] != 0u) ctx->stop = 1;
         }
@@ -5076,8 +5102,9 @@ int gpu_run_pica_list(ArmCpu *c, uint32_t addr, uint32_t size)
         p_run_list(c, gpu_pica_phys_to_guest(addr), size, &ctx, 0);
         if (saved_round != FE_TONEAREST) fesetround(saved_round);
     }
-    /* Ende der Kommandoliste: der Gast darf die Ergebnisse lesen. */
-    if (g_hw_render) hw_flush_to_guest();
+    /* Ende der Kommandoliste: der Gast darf die Ergebnisse lesen
+       (veroeffentlicht; zurueckgelesen wird beim ersten Zugriff). */
+    if (g_hw_render) hw_publish();
     g_pica_lists++;
     if (diag) {
         int i, first = 1;
@@ -5196,6 +5223,7 @@ static void p_encode_pixel(uint32_t fmt, uint8_t *p, GpuColor col) {
  * Adressen (GSP/PICA-Transfers arbeiten mit physischen Adressen). */
 static void p_display_transfer_run(ArmCpu *c, uint32_t in_va, uint32_t out_va,
                                    uint32_t in_size, uint32_t out_size, uint32_t flags) {
+    uint8_t *m = p_view(c);   /* Zweitansicht, Arbeitspaket 10 */
     const uint32_t in_w = in_size & 0xFFFFu, in_h = (in_size >> 16) & 0xFFFFu;
     const uint32_t out_w = out_size & 0xFFFFu, out_h = (out_size >> 16) & 0xFFFFu;
     const uint32_t in_fmt = (flags >> 8) & 7u, out_fmt = (flags >> 12) & 7u;
@@ -5265,24 +5293,24 @@ static void p_display_transfer_run(ArmCpu *c, uint32_t in_va, uint32_t out_va,
                 (uint64_t)dst + dof + (uint32_t)out_bpp > c->mem_size)
                 continue;
 
-            col = p_decode_pixel(in_fmt, c->mem + src + so);
+            col = p_decode_pixel(in_fmt, m + src + so);
             if (scaling == 1u) {
-                GpuColor p1 = p_decode_pixel(in_fmt, c->mem + src + so + (uint32_t)in_bpp);
+                GpuColor p1 = p_decode_pixel(in_fmt, m + src + so + (uint32_t)in_bpp);
                 col.r = (uint8_t)((col.r + p1.r) / 2u);
                 col.g = (uint8_t)((col.g + p1.g) / 2u);
                 col.b = (uint8_t)((col.b + p1.b) / 2u);
                 col.a = (uint8_t)((col.a + p1.a) / 2u);
             } else if (scaling == 2u) {
                 const uint32_t b = (uint32_t)in_bpp;
-                GpuColor p1 = p_decode_pixel(in_fmt, c->mem + src + so + b);
-                GpuColor p2 = p_decode_pixel(in_fmt, c->mem + src + so + 2u * b);
-                GpuColor p3 = p_decode_pixel(in_fmt, c->mem + src + so + 3u * b);
+                GpuColor p1 = p_decode_pixel(in_fmt, m + src + so + b);
+                GpuColor p2 = p_decode_pixel(in_fmt, m + src + so + 2u * b);
+                GpuColor p3 = p_decode_pixel(in_fmt, m + src + so + 3u * b);
                 col.r = (uint8_t)((col.r + p1.r + p2.r + p3.r) / 4u);
                 col.g = (uint8_t)((col.g + p1.g + p2.g + p3.g) / 4u);
                 col.b = (uint8_t)((col.b + p1.b + p2.b + p3.b) / 4u);
                 col.a = (uint8_t)((col.a + p1.a + p2.a + p3.a) / 4u);
             }
-            p_encode_pixel(out_fmt, c->mem + dst + dof, col);
+            p_encode_pixel(out_fmt, m + dst + dof, col);
         }
     }
 }
@@ -5292,6 +5320,7 @@ static void p_display_transfer_run(ArmCpu *c, uint32_t in_va, uint32_t out_va,
 static void p_texture_copy_run(ArmCpu *c, uint32_t src, uint32_t dst, uint32_t size,
                                uint32_t in_w_raw, uint32_t in_gap_raw,
                                uint32_t out_w_raw, uint32_t out_gap_raw) {
+    uint8_t *m = p_view(c);   /* Zweitansicht, Arbeitspaket 10 */
     uint32_t rem = size & ~0xFu;
     uint32_t in_gap = in_gap_raw * 16u;
     uint32_t out_gap = out_gap_raw * 16u;
@@ -5317,7 +5346,7 @@ static void p_texture_copy_run(ArmCpu *c, uint32_t src, uint32_t dst, uint32_t s
     while (rem > 0u) {
         uint32_t n = ri < ro ? ri : ro;
         if (n > rem) n = rem;
-        memmove(c->mem + dst, c->mem + src, n);
+        memmove(m + dst, m + src, n);
         src += n; dst += n;
         ri -= n; ro -= n; rem -= n;
         if (ri == 0u) { ri = in_width; src += in_gap; }
@@ -5389,6 +5418,7 @@ static uint32_t p_merge(uint32_t old, uint32_t value, uint32_t mask)
 static void p_mem_fill(ArmCpu *c, uint32_t start, uint32_t end,
                        uint32_t value, uint32_t control)
 {
+    uint8_t *m = p_view(c);   /* Zweitansicht, Arbeitspaket 10 */
     /* Der Port legt Gastadressen unter (addr & 0x1FFFFFFF) im Hostpuffer ab
        (wie arm_mem_read/write und p_read32). */
     uint64_t so = start & 0x1FFFFFFFu, eo = end & 0x1FFFFFFFu;
@@ -5407,10 +5437,10 @@ static void p_mem_fill(ArmCpu *c, uint32_t start, uint32_t end,
     pat[1] = (uint8_t)((value >> 8) & 0xFFu);
     pat[2] = (uint8_t)((value >> 16) & 0xFFu);
     pat[3] = (uint8_t)((value >> 24) & 0xFFu);
-    memcpy(c->mem + so, pat, bpp);
+    memcpy(m + so, pat, bpp);
     for (done = bpp; done < n; ) {
         uint64_t k = done < n - done ? done : n - done;
-        memcpy(c->mem + so + done, c->mem + so, (size_t)k);
+        memcpy(m + so + done, m + so, (size_t)k);
         done += k;
     }
 }
@@ -5425,14 +5455,24 @@ static void p_ext_memory_fill(ArmCpu *c, int index, int intr_index)
     uint32_t value = f[2], control = f[3];
 
     if ((control & 1u) == 0u) return;
-    /* Vor dem Gast-Schreiben ausstehende HW-Ergebnisse sichern und das
-       Ziel verwerfen (der naechste HW-Draw laedt neu aus dem Gast). */
-    hw_sync_guest();
+    /* Vor dem Gast-Schreiben ausstehende HW-Ergebnisse veroeffentlichen und
+       das Ziel verwerfen (der naechste HW-Draw laedt neu aus dem Gast).
+       Ein noch nicht zurueckgelesenes Ergebnis, das der Fill ganz
+       ueberschreibt, wird verworfen statt gelesen. */
+    if (g_hw_render) hw_release_target();
     p_hw_tex_gen_bump();
     {
         uint32_t gs = gpu_pica_phys_to_guest(start);
         uint32_t ge = gpu_pica_phys_to_guest(end);
-        if (ge > gs) gpu_pica_invalidate_tex_range(gs, ge - gs);
+        if (ge > gs) {
+            /* Genau die Bytes, die p_mem_fill schreibt (ganze Elemente). */
+            uint64_t so = gs & 0x1FFFFFFFu, eo = ge & 0x1FFFFFFFu;
+            uint32_t bpp = (control & 0x200u) ? 4u : (control & 0x100u) ? 3u : 2u;
+            if (start != 0u && so < eo && eo <= c->mem_size)
+                gpu_pica_guest_access(c->mem + so, (uint32_t)((eo - so) / bpp * bpp), 1,
+                                      "memfill");
+            gpu_pica_invalidate_tex_range(gs, ge - gs);
+        }
     }
     p_mem_fill(c, gpu_pica_phys_to_guest(start), gpu_pica_phys_to_guest(end),
                value, control);
@@ -5492,10 +5532,32 @@ static void p_ext_transfer(ArmCpu *c)
         printf("[gpu] transfer in=%08X out=%08X flags=%08X sz=%08X/%08X tc=%u\n",
                in_p, out_p, flags, p_ext_regs[0x303], p_ext_regs[0x302],
                (flags >> 3) & 1u);
-    /* Vorher ausstehende HW-Ergebnisse sichern (der Flush erhoeht die
+    /* Vorher ausstehende HW-Ergebnisse veroeffentlichen (erhoeht die
        Texturgeneration) und das Ziel verwerfen. Die Kopie selbst markiert
-       nur die Cache-Eintraege im tatsaechlich beschriebenen Zielbereich. */
-    hw_sync_guest();
+       nur die Cache-Eintraege im tatsaechlich beschriebenen Zielbereich.
+       Quelle und Ziel melden (Arbeitspaket 10): noch nicht zurueckgelesene
+       Ergebnisse dort zuerst in den Gast (Azahar: FlushRegion der Quelle,
+       Invalidate des Ziels). */
+    if (g_hw_render) {
+        uint32_t gi = gpu_pica_phys_to_guest(in_p) & 0x1FFFFFFFu;
+        uint32_t go = gpu_pica_phys_to_guest(out_p) & 0x1FFFFFFFu;
+        uint64_t ni, no;
+        hw_release_target();
+        if (flags & 8u) {
+            ni = p_texture_copy_extent(p_ext_regs[0x308], p_ext_regs[0x309] & 0xFFFFu,
+                                       (p_ext_regs[0x309] >> 16) & 0xFFFFu);
+            no = p_texture_copy_extent(p_ext_regs[0x308], p_ext_regs[0x30A] & 0xFFFFu,
+                                       (p_ext_regs[0x30A] >> 16) & 0xFFFFu);
+        } else {
+            ni = (uint64_t)(p_ext_regs[0x303] & 0xFFFFu) *
+                 ((p_ext_regs[0x303] >> 16) & 0xFFFFu) * p_bpp((flags >> 8) & 7u);
+            no = p_display_transfer_extent(p_ext_regs[0x303], p_ext_regs[0x302], flags);
+        }
+        if (ni > c->mem_size - gi) ni = c->mem_size - gi;
+        if (no > c->mem_size - go) no = c->mem_size - go;
+        if (gi < c->mem_size) gpu_pica_guest_access(c->mem + gi, (uint32_t)ni, 0, "transfer_quelle");
+        if (go < c->mem_size) gpu_pica_guest_access(c->mem + go, (uint32_t)no, 2, "transfer_ziel");
+    }
     if (flags & 8u) {                   /* is_texture_copy */
         /* Azahar regs_external.h DisplayTransferConfig: flags@0x304,
            trigger@0x306, texture_copy.size@0x308, input_size@0x309,

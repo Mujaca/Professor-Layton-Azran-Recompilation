@@ -1,6 +1,7 @@
 #ifndef HW_D3D11_H
 #define HW_D3D11_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 /* D3D11-Rasterizer fuer die PICA-Pipeline (Meilenstein M9, docs/IDEAS.md).
@@ -203,8 +204,36 @@ int hw_continue_draw(unsigned serial);
 int hw_triangles(const HwVertex *v, int n);
 
 /* Farb-/Tiefenpuffer ins Gast-VRAM schreiben (nur wenn seit dem letzten
- * Schreiben wirklich GPU-Ergebnisse ausstehen). */
+ * Schreiben wirklich GPU-Ergebnisse ausstehen); synchron, wartet auf die GPU
+ * (Selbsttests). Der Port benutzt hw_publish. */
 int hw_flush_to_guest(void);
+
+/* Arbeitspaket 10: Ergebnisse des aktuellen Ziels gastsichtbar machen, ohne
+ * auf die GPU zu warten (Ende einer Kommandoliste, vor P3D). Die Gastseiten
+ * werden geschuetzt und erst beim ersten Zugriff (oder hw_guest_access)
+ * zurueckgelesen; ohne hw_set_guest_alias sofort (wie hw_flush_to_guest).
+ * Rueckgabe 1, wenn Ergebnisse anstanden. */
+int hw_publish(void);
+/* Veroeffentlichen und den HW-Zielzustand verwerfen (vor GX-Schreib-
+ * operationen wie MemoryFill/Transfers; die Bereiche meldet der Aufrufer
+ * mit hw_guest_access). */
+void hw_release_target(void);
+/* Der Aufrufer greift gleich auf die Gastbytes [p, p+len) zu (Host-Zeiger in
+ * den Gastspeicher): mode 0 = lesen (ausstehende Ergebnisse, die dort
+ * etwas veraendert haben, zuerst zurueckschreiben), mode 2 = teilweise
+ * schreiben (jedes ueberlappende Ergebnis zuerst zurueck), mode 1 =
+ * vollstaendig ueberschreiben (ganz abgedeckte Ergebnisse verwerfen). why nur Diagnose
+ * (HLE_RBTRACE). Rueckgabe: Zeiger fuer den Zugriff (Zweitansicht, falls
+ * vorhanden): Seiten, die ein Nachbarziel teilt, bleiben geschuetzt, ohne
+ * dass der Zugriff fehlschlaegt (Kernelmodus: ReadFile/WriteFile) oder das
+ * Nachbarergebnis anfordert. Alle anderen Zugriffe faengt der Seitenschutz
+ * ab. */
+unsigned char *hw_guest_access(const unsigned char *p, uint64_t len, int mode,
+                               const char *why);
+/* Zweitansicht des Gastspeichers (dieselben Seiten unter alias), ueber die
+ * das Rueckschreiben schreibt, waehrend die Seiten der Hauptansicht base
+ * noch geschuetzt sind. Erst damit veroeffentlicht hw_publish asynchron. */
+void hw_set_guest_alias(unsigned char *base, unsigned char *alias, size_t size);
 
 /* Vor einer Gast-Schreiboperation (MemoryFill, DisplayTransfer,
  * TextureCopy, Software-Draw): ausstehende GPU-Ergebnisse zuerst ins

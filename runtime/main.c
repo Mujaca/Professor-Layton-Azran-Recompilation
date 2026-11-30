@@ -27,6 +27,7 @@
  */
 #include "arm_cpu.h"
 #include "arm_trace.h"
+#include "dsp_hle.h"
 #include "frame_clock.h"
 #include "framebuffer.h"
 #include "gpu.h"
@@ -58,6 +59,29 @@
 void fn_00100000(ArmCpu *c);
 
 static unsigned char *g_mem = NULL;
+
+/* Gastspeicher als Abschnitt mit zwei Ansichten (Arbeitspaket 10): g_mem ist
+ * die Ansicht fuer Gast und Runtime, die zweite benutzt nur der
+ * HW-Renderer, um zurueckgelesene GPU-Ergebnisse zu schreiben, waehrend die
+ * Seiten von g_mem noch geschuetzt sind (runtime/gpu/hw_d3d11.c
+ * "Veroeffentlichen"). Beide sind mit Nullen gefuellt wie calloc. Schlaegt
+ * das fehl, bleibt calloc ohne Zweitansicht (Rueckschreiben sofort). */
+static unsigned char *guest_mem_alloc(void) {
+    HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_COMMIT,
+                                    0, MEM_SIZE, NULL);
+    if (sec != NULL) {
+        unsigned char *a = (unsigned char *)MapViewOfFile(sec, FILE_MAP_ALL_ACCESS, 0, 0, MEM_SIZE);
+        unsigned char *b = (unsigned char *)MapViewOfFile(sec, FILE_MAP_ALL_ACCESS, 0, 0, MEM_SIZE);
+        CloseHandle(sec);       /* die Ansichten halten den Abschnitt */
+        if (a != NULL && b != NULL) {
+            gpu_pica_set_guest_alias(a, b, MEM_SIZE);
+            return a;
+        }
+        if (a) UnmapViewOfFile(a);
+        if (b) UnmapViewOfFile(b);
+    }
+    return (unsigned char *)calloc(1, MEM_SIZE);
+}
 static ArmCpu g_cpu;
 static volatile int g_halt = 0;
 static unsigned char g_rgb[FB_W * FB_H * 3];
@@ -268,6 +292,7 @@ int main(int argc, char **argv) {
     int shot_every = 0;
     int shot_from = 0;
     int shot_guest = 0;
+    int mute = 0;
     int gast_shot_next = 0;
     int renderer_hw = 1;      /* M17: Hardware-Renderer ist Standard */
     int scale = 0;
@@ -299,6 +324,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--shot-every") == 0 && i + 1 < argc) shot_every = atoi(argv[++i]);
         else if (strcmp(argv[i], "--shot-from") == 0 && i + 1 < argc) shot_from = atoi(argv[++i]);
         else if (strcmp(argv[i], "--shot-guest") == 0) shot_guest = 1;
+        else if (strcmp(argv[i], "--mute") == 0) mute = 1;
         else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) frames_limit = atoi(argv[++i]);
         else if (strcmp(argv[i], "--frames-guest") == 0 && i + 1 < argc) guest_limit = atoi(argv[++i]);
         else if (strcmp(argv[i], "--press") == 0 && i + 1 < argc)
@@ -339,8 +365,11 @@ int main(int argc, char **argv) {
         else romfs = argv[i];
     }
     if (shot != NULL && frames_limit < 0 && guest_limit < 0) frames_limit = 600;
+    { const char *e = getenv("HLE_MUTE"); if (e && *e && strcmp(e, "0") != 0) mute = 1;
+      if (det || shot != NULL || shot_every > 0 || frames_limit >= 0 || guest_limit >= 0) mute = 1;
+      if (mute) { audio_dsp_set_host_output(0); printf("[port] Ton aus (--mute, HLE_MUTE oder Testlauf)\n"); } }
 
-    g_mem = (unsigned char *)calloc(1, MEM_SIZE);
+    g_mem = guest_mem_alloc();
     if (!g_mem) return fatal(2, "kein Speicher");
     {
         FILE *f = fopen("out/exefs/code_decomp.bin", "rb");
@@ -561,7 +590,8 @@ int main(int argc, char **argv) {
         if (vd != NULL && *vd != 0) {
             FILE *f = fopen(vd, "wb");
             if (f != NULL) {
-                fwrite(g_mem + 0x1F000000u, 1, 0x600000u, f);
+                fwrite(gpu_pica_guest_access(g_mem + 0x1F000000u, 0x600000u, 0, "vram_dump"),
+                       1, 0x600000u, f);
                 fclose(f);
                 printf("VRAM-Dump: %s (0x600000 Byte)\n", vd);
             }

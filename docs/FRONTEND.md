@@ -344,6 +344,18 @@ Aufloesung anzeigen, ohne dass sich irgendetwas Gastsichtbares aendert.
   Bild ~12 ms, der GX-Worker wartete und das Spiel brach zeitweise auf 3-6
   Gast-fps ein.) F11, `--split-screens` und Fenstergroessen
   wie oben.
+* **Rueckschreiben bei Bedarf (Arbeitspaket 10):** Am Listenende und vor
+  jedem P3D-Interrupt wird das Ergebnis nur veroeffentlicht (GPU-Kopie in
+  eine Staging-Textur, Gastseiten `PAGE_NOACCESS`), nicht mehr synchron
+  zurueckgelesen. Gelesen wird beim ersten Zugriff: bekannte Verbraucher
+  (Transfers, DMA, Dateien, Texturen, Anzeige) melden ihren Bereich, alle
+  anderen (Gastcode) loesen eine Zugriffsverletzung aus, die ein Vectored
+  Exception Handler bedient. Dafuer legt `main.c` den Gastspeicher als
+  Abschnitt mit zwei Ansichten an (`CreateFileMapping`, gleicher Inhalt
+  wie bisher `calloc`); ueber die zweite schreibt der Renderer, waehrend die
+  erste noch geschuetzt ist. Schlaegt das fehl, liest der Renderer wie
+  frueher sofort zurueck. Gastsichtbar bleibt alles bitgleich; Diagnose
+  `HLE_RBTRACE` (docs/TOOLS.md).
 * **Threading:** Das Immediate Context gehoert dem GX-Worker. Die Anzeige
   zeichnet in einen Deferred Context und fuehrt die Befehlsliste unter
   `hw_lock()` mit wiederhergestelltem Context-Zustand aus; alle

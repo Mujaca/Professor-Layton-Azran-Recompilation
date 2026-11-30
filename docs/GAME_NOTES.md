@@ -620,7 +620,8 @@ port.exe; je 1-2 Laeufe, Spiel begrenzt den Dialog auf 30, Titel/Menue auf
   sobald die Liste das Interrupt-Register schreibt (in `p_run_list`),
   `hw_flush_to_guest` schreibt das Ergebnis erst danach in den Gast.
   Folgebefehle der GX-Queue (DisplayTransfer) warten korrekt; liest
-  Gastcode das Ziel direkt nach P3D, saehe er noch alte Bytes.
+  Gastcode das Ziel direkt nach P3D, saehe er noch alte Bytes. (Behoben in
+  Arbeitspaket 10: veroeffentlichen vor P3D, siehe "Ruecklesen bei Bedarf".)
 * Mit 4 parallelen Rechenprozessen (8 Kerne) blieben bei Skala 3 beide
   nahe 30 (master 29,6, perf 29,8); die frueheren Einbrueche auf 20 kamen
   mit einem zweiten port.exe (CPU, GPU und Speicher geteilt).
@@ -631,6 +632,87 @@ port.exe; je 1-2 Laeufe, Spiel begrenzt den Dialog auf 30, Titel/Menue auf
   Einbrueche: folgen auf Wechsel der GPU-Leistungsstufe (P-State), der
   synchrone Ruecklesevorgang wartet den Stillstand ab (`rueck_ms` 2-3 s je
   5 s, `HLE_GXSTAT`, 058b985); Details docs/ROADMAP.md Arbeitspaket 8.
+
+## Ruecklesen bei Bedarf (Arbeitspaket 10, 2026-11-30, Branch readback)
+
+**Befund (Messung vor der Aenderung):** Diagnose-Experiment auf master
+(Seitenschutz auf jedes Ziel nach dem Rueckschreiben, erster Zugriff mit
+Funktionsname protokolliert; heute `HLE_RBTRACE`), 3D-Dialog Froenborg,
+Skala 3, deterministisch:
+
+* Figuren-Zwischenziel `0x1F112280` (512x800 RGBA8 + D16): ~2,3
+  Rueckschreibungen je Gast-Frame, keine davon von der CPU gelesen - der
+  naechste Zugriff ist der MemoryFill vor dem naechsten Halbbild, der das
+  Ziel komplett ueberschreibt. Auf dieses Ziel entfielen ~2/3 der
+  Wartezeit (`warten` je Rueckschreiben im Mittel ~18 ms in einer Phase mit
+  langsamer GPU, s. u.).
+* Bildschirmziel `0x1F2A2300` (240x400 bzw. 240x320): jedes Ergebnis liest
+  der CPU-DisplayTransfer direkt danach (~0,1 ms nach dem Listenende).
+* Eine 512x512-RGB8-Textur bei `0x1F070800` reicht mit ihren letzten
+  Kachelzeilen in die ersten ~124 KB des Figurenziels; ihr Hash/Upload
+  braucht diese Bytes (~3 ms nach dem Listenende).
+* Titel/Menue: zusaetzlich TextureCopy/DMA (`memmove`) und der
+  Schattenvergleich am Listenanfang (`memcmp`). Gastcode las in keiner Szene
+  ein Renderziel.
+
+**Umsetzung** (runtime/gpu/hw_d3d11.c "Veroeffentlichen", docs/FRONTEND.md):
+Listenende und P3D veroeffentlichen nur (GPU-Kopie in Staging,
+Seitenschutz); Leser melden sich (`hw_guest_access`) oder loesen per
+Seitenschutz das Ruecklesen aus; MemoryFill ueber das ganze Ziel verwirft
+ohne Lesen. Leser ausserhalb der seit dem Laden beruehrten Zeilen
+(konservatives Zeilenband je Draw) brauchen kein Ruecklesen. Damit:
+Figurenziel nie mehr gelesen ausser fuer die ueberlappende Textur,
+Bildschirmziel weiter vom CPU-DisplayTransfer.
+
+**P3D:** wird jetzt erst nach dem Veroeffentlichen gemeldet; ein Gastzugriff
+danach liest per Seitenschutz das fertige Ergebnis (Selbsttest
+"Asynchron" in tests/hw_selftest.c). Vorher kam P3D ~1 ms vor dem
+Rueckschreiben.
+
+**Bitgleich:** froenborg `--every 50` Skala 1 und 3 (88 Bilder + Endbild,
+dazu 89 hd-Bilder) und Software-Renderer gegen master gleich; Raetsel-Lauf
+siehe docs/ROADMAP.md Arbeitspaket 10.
+
+**Messwerte** (RTX 5070 Ti, `HLE_GXSTAT`, `rueck_ms` = Warten auf die GPU je
+5 s, GX = Befehlszeit des GX-Workers je Gast-Frame). Deterministisch,
+froenborg bis g5050, Dialog ab g4450:
+
+| Skala | master GX / rueck_ms | readback GX / rueck_ms |
+|---|---|---|
+| 1 | 28,6-32,1 ms / 500-725 | 24,9-25,1 ms / 154-177 |
+| 3 | 31,3-34,4 ms / 729-972 | 28,3-28,8 ms / 582-684 |
+
+Echtzeit (`--realtime`, je 2 Laeufe, Gast-fps aus `[port]` je 300
+Host-Frames, Dialog ab g4550, Titel g1800-2500; Spiel begrenzt Dialog auf 30,
+Titel auf 60):
+
+| Szene | master Gast-fps / rueck_ms / GX | readback Gast-fps / rueck_ms / GX |
+|---|---|---|
+| Titel Skala 1 | 59,8 / 320-620 / 7,9-9,8 | 59,8 / 196-241 / 6,6-7,5 |
+| Titel Skala 3 | 59,7-59,8 / 625-690 / 8,2-9,4 | 59,6-59,8 / 533-597 / 7,7-9,0 |
+| 3D-Dialog Skala 1 | 29,9 / 351-539 / 26,3-30,0 | 29,9 / 136-154 / 23,6-24,2 |
+| 3D-Dialog Skala 3 | 29,9 (Lauf b) / 582-599 / 28,4-28,8 | 29,9 / 335-364 / 25,6-25,9 |
+
+* master Skala 3 Lauf a: ~45 s Einbruch auf 2,9-20 Gast-fps,
+  `rueck_ms` 1,0-3,6 s je 5 s, GX bis 400 ms je Frame, danach wieder 29,9.
+  Waehrend dieses Laufs (und master Skala 1 Lauf a) lief der port.exe des
+  Nutzers (Skala 3) parallel; ob ein Leistungsstufenwechsel die Ursache war,
+  ist nicht belegt (nvidia-smi nicht mitgeschrieben). In den readback-Laeufen
+  (ohne Fremdprozess) trat kein Einbruch auf - kein Nachweis, dass er nicht
+  mehr auftreten kann.
+* Frueher am selben Tag lief die GPU zeitweise dauerhaft langsam
+  (deterministisch master `rueck_ms` 3,1-3,3 s je 5 s, GX ~92 ms je Frame);
+  readback dort 3,0 s und ~80 ms (Zwischenstand ohne Zeilenverfolgung):
+  solange Textur und DisplayTransfer die Bytes je Halbbild brauchen, bleibt
+  eine Abhaengigkeit von der GPU-Latenz.
+* Rest: der CPU-DisplayTransfer liest das Bildschirmziel direkt nach dem
+  Listenende (`transfer_quelle`), die RGB8-Textur ueberlappt die (beruehrten)
+  Figurenzeilen (`textur`). Beides liesse sich nur mit einem
+  DisplayTransfer auf der GPU (Ergebnis wiederum erst bei Bedarf lesen) bzw.
+  Texturen direkt aus dem GPU-Ziel (Formatumdeutung RGBA8 -> RGB8) vermeiden;
+  nicht umgesetzt.
+* Raetsel 001: in Echtzeit nicht messbar (Eingaben treffen nicht, siehe
+  Arbeitspaket 8); deterministisch bitgleich (docs/ROADMAP.md).
 
 ## Daily Puzzle / SpotPass-Download (2026-11-27, Branch boss-service, in master a2984da)
 

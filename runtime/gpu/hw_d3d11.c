@@ -183,6 +183,15 @@ static int g_have_state;
 static int g_guest_dirty = 1;
 static int g_rendered;          /* GPU-Ergebnisse stehen noch nicht im Gast */
 static int g_depth_dirty;       /* seit dem letzten Flush wurde Tiefe/Stencil geschrieben */
+/* Arbeitspaket 10: Id des noch nicht zurueckgelesenen Ergebnisses (HwPub) je
+ * Teil des aktuellen Ziels (0 Farbe, 1 Tiefe/Stencil); 0 = keins. Solange es
+ * lebt, sind die Gastseiten geschuetzt und damit unveraendert. */
+static unsigned long long g_pend_id[2];
+/* Arbeitspaket 10: Pixelzeilen (D3D-Orientierung) des aktuellen Ziels, die
+ * Dreiecke seit dem Laden bzw. der letzten Veroeffentlichung beruehrt haben
+ * koennen (konservativ). Ausserhalb stimmen GPU-Inhalt und Gastbytes
+ * ueberein; ein Leser dort braucht kein Ruecklesen. */
+static int g_dirty_y0 = 0x7FFFFFFF, g_dirty_y1 = -1;
 static unsigned long long g_draws, g_flushes;
 static unsigned long long g_depth_writes;
 static unsigned long long g_tex_uploads;
@@ -325,6 +334,9 @@ typedef struct {
      * interne Kopie veraltet. */
     int shown, hr_skipped;
     unsigned long long last_use;
+    /* Arbeitspaket 10: chash/dhash werden erst gebildet, wenn das
+     * veroeffentlichte Ergebnis (HwPub-Id) im Gast steht. */
+    unsigned long long cpend, dpend;
 } HwSurf;
 #define HW_SURF_N 8
 static HwSurf g_surf[HW_SURF_N];
@@ -366,7 +378,27 @@ static ID3D11RasterizerState *g_rs_util;
 
 static uint64_t fnv1a(const unsigned char *p, uint32_t n);
 static void surf_attach(const HwDrawState *st);
-static void surf_after_flush(int depth_written);
+static void surf_after_publish(unsigned long long cid, unsigned long long did);
+/* Arbeitspaket 10: Ruecklesen bei Bedarf (siehe "Veroeffentlichen"). */
+static int pub_live(unsigned long long id);
+static void pub_access_l(const unsigned char *p, uint64_t len, int mode, const char *why);
+static void pub_resolve_all_l(const char *why);
+static int hw_publish_l(void);
+static void pub_release_all(void);
+static int g_pub_used;               /* lebende HwPub-Eintraege */
+/* Gastspeicher (Hauptansicht) und Zweitansicht (hw_set_guest_alias). */
+static unsigned char *g_gm_base, *g_gm_alias;
+static size_t g_gm_size;
+/* Eigene Zugriffe des Renderers (Laden, Hashes, Schattenkopien) lesen ueber
+ * die Zweitansicht: geschuetzte Seiten, die ein Ziel mit einem Nachbarpuffer
+ * teilt, loesen so keinen Fehler aus. Vorher muss pub_access_l den Bereich
+ * gemeldet haben (sonst stuende dort noch der alte Stand). */
+static unsigned char *gv(const unsigned char *p)
+{
+    if (g_gm_alias != NULL && p >= g_gm_base && p < g_gm_base + g_gm_size)
+        return g_gm_alias + (p - g_gm_base);
+    return (unsigned char *)p;
+}
 static void surf_release_all(void);
 static void hr_bind(int hires);
 static int hr_active(void);
@@ -445,9 +477,22 @@ static void hw_invalidate_texture_range_l(uint32_t offset, uint32_t bytes)
             s->stale = 1;
     }
 }
+/* Ziel veroeffentlichen und den HW-Zielzustand verwerfen (der naechste
+ * HW-Draw laedt neu aus dem Gast bzw. dem Zielcache). */
+static void hw_release_target_l(void)
+{
+    if (g_have_state && g_rendered && !g_guest_dirty) hw_publish_l();
+    g_pend_n = 0;
+    g_batch_ok = 0;
+    g_have_state = 0;
+    g_rendered = 0;
+    g_guest_dirty = 0;
+}
 static void hw_sync_guest_l(void)
 {
-    if (g_have_state && g_rendered && !g_guest_dirty) hw_flush_to_guest();
+    if (g_have_state && g_rendered && !g_guest_dirty) hw_publish_l();
+    /* Software-Pfad: liest/schreibt Ziele und Texturen direkt im Gast. */
+    pub_resolve_all_l("sw_pfad");
     /* Zielzustand verwerfen: der naechste HW-Draw laedt neu aus dem Gast. */
     g_pend_n = 0;
     g_batch_ok = 0;
@@ -1412,8 +1457,8 @@ static void shadow_capture(void) {
         shadow_invalidate();
         return;
     }
-    if (clen) memcpy(g_sh_color, g_state.color_mem, clen);
-    if (dlen) memcpy(g_sh_depth, g_state.depth_mem, dlen);
+    if (clen) memcpy(g_sh_color, gv(g_state.color_mem), clen);
+    if (dlen) memcpy(g_sh_depth, gv(g_state.depth_mem), dlen);
     g_sh_color_len = clen;
     g_sh_depth_len = dlen;
     g_sh_valid = 1;
@@ -1506,6 +1551,7 @@ static void release_targets(void) {
     if (g_dsv) { ID3D11DepthStencilView_Release(g_dsv); g_dsv = NULL; }
     if (g_depth_dsv_tex) { ID3D11Texture2D_Release(g_depth_dsv_tex); g_depth_dsv_tex = NULL; }
     g_target_w = g_target_h = 0;
+    g_pend_id[0] = g_pend_id[1] = 0;
 }
 
 /* ---- Zielcache (Arbeitspaket 8) ----------------------------------------
@@ -1538,6 +1584,7 @@ typedef struct {
     unsigned char *sh_color, *sh_depth;
     uint32_t sh_color_cap, sh_depth_cap, sh_color_len, sh_depth_len;
     int sh_valid;
+    unsigned long long pend[2];     /* wie g_pend_id */
 } HwTgt;
 #define HW_TGT_N 4
 static HwTgt g_tgt[HW_TGT_N];
@@ -1604,6 +1651,8 @@ static void tgt_park(void)
     t->sh_color_cap = g_sh_color_cap; t->sh_depth_cap = g_sh_depth_cap;
     t->sh_color_len = g_sh_color_len; t->sh_depth_len = g_sh_depth_len;
     t->sh_valid = g_sh_valid;
+    t->pend[0] = g_pend_id[0]; t->pend[1] = g_pend_id[1];
+    g_pend_id[0] = g_pend_id[1] = 0;
     g_color_tex = NULL; g_color_rtv = NULL; g_color_srv = NULL;
     g_color_shadow = NULL; g_color_shadow_srv = NULL; g_color_stage = NULL;
     g_depth_dsv_tex = NULL; g_dsv = NULL; g_depth_srv = NULL; g_stencil_srv = NULL;
@@ -1629,9 +1678,19 @@ static int tgt_take(const HwDrawState *st, int *found)
         }
     if (t == NULL) return 0;
     *found = 1;
+    /* Ein noch nicht zurueckgelesener Teil (HwPub lebt) ist geschuetzt und
+       damit unveraendert; nur die uebrigen Teile per Schattenkopie pruefen. */
+    if (t->content_ok && t->sh_valid) {
+        if (!pub_live(t->pend[0])) pub_access_l(st->color_mem, t->sh_color_len, 0, "ziel_pruefen");
+        if (!pub_live(t->pend[1])) pub_access_l(st->depth_mem, t->sh_depth_len, 0, "ziel_pruefen");
+    }
     same = t->content_ok && t->sh_valid &&
-           memcmp(st->color_mem, t->sh_color, t->sh_color_len) == 0 &&
-           memcmp(st->depth_mem, t->sh_depth, t->sh_depth_len) == 0;
+           (pub_live(t->pend[0]) ||
+            memcmp(gv(st->color_mem), t->sh_color, t->sh_color_len) == 0) &&
+           (pub_live(t->pend[1]) ||
+            memcmp(gv(st->depth_mem), t->sh_depth, t->sh_depth_len) == 0);
+    g_pend_id[0] = same ? t->pend[0] : 0;
+    g_pend_id[1] = same ? t->pend[1] : 0;
     g_color_tex = t->color_tex; g_color_rtv = t->color_rtv; g_color_srv = t->color_srv;
     g_color_shadow = t->color_shadow; g_color_shadow_srv = t->color_shadow_srv;
     g_color_stage = t->color_stage;
@@ -1660,6 +1719,8 @@ static int create_targets(const HwDrawState *st) {
     uint32_t bpp = fmt_bpp(st->color_format);
     int x, y, found = 0, keep;
     DXGI_FORMAT dfmt = depth_dxgi(st->depth_format);
+    HwDrawState sv;                 /* st mit Zweitansicht (Laden) */
+    const HwDrawState *st0 = st;    /* Gastzeiger (Hauptansicht) */
 
     g_tgt_reused = 0;
     tgt_park();
@@ -1760,6 +1821,18 @@ upload:
     if (keep) {
         g_tgt_kept++;
     } else {
+        /* Neu laden liest die Gastbytes: ausstehende Ergebnisse in diesem
+           Bereich (auch des Ziels selbst) zuerst in den Gast. */
+        g_pend_id[0] = g_pend_id[1] = 0;
+        if (st->color_mem)
+            pub_access_l(st->color_mem, (uint64_t)w * h * bpp, 0, "ziel_laden");
+        if (st->depth_mem)
+            pub_access_l(st->depth_mem, (uint64_t)w * h * depth_bpp(st->depth_format), 0,
+                         "ziel_laden");
+        sv = *st;
+        sv.color_mem = gv(st->color_mem);
+        sv.depth_mem = gv(st->depth_mem);
+        st = &sv;
         /* Gastinhalt in eine lineare RGBA8-Flaeche dekodieren (PICA-Kachelung). */
         stage = (unsigned char *)calloc((size_t)w * h * 4u, 1);
         if (!stage) return 0;
@@ -1808,10 +1881,12 @@ upload:
     g_tgt_reused = keep;
     g_target_w = w;
     g_target_h = h;
+    g_dirty_y0 = 0x7FFFFFFF;
+    g_dirty_y1 = -1;
     g_guest_dirty = 0;
     g_rendered = 0;
     g_depth_dirty = 0;
-    surf_attach(st);
+    surf_attach(st0);
     return 1;
 }
 
@@ -2027,6 +2102,7 @@ void hw_shutdown(void) {
     }
     g_tex_cache_bytes = 0;
     g_texbind[0] = g_texbind[1] = g_texbind[2] = -1;
+    pub_release_all();
     if (g_tex_dummy) { ID3D11ShaderResourceView_Release(g_tex_dummy); g_tex_dummy = NULL; }
     release_targets();
     tgt_release_all();
@@ -2358,7 +2434,7 @@ static int texslot_upload(HwTexSlot *s, const HwDrawState *st, const HwTexture *
     if (ts == 0u || tiles == 0u) return 0;
     if (t->width == 0u || t->height == 0u || (uint64_t)tiles * ts > t->bytes)
         return 0;
-    src = st->guest_mem + t->offset;
+    src = gv(st->guest_mem + t->offset);
     th = t->height / 8u;
     strip = (t->width / 8u) * ts;             /* Bytes je Kachelzeile */
 
@@ -2512,6 +2588,10 @@ static void bind_textures(const HwDrawState *st)
            Der Byte-Hash laeuft hoechstens einmal pro Kommandoliste je
            Textur, bei neuer Texturgeneration oder nach einem
            GX-Schreibzugriff in den Bereich. */
+        /* Liegt die Textur (ganz oder teilweise) auf einem noch nicht
+           zurueckgelesenen Ziel, zuerst lesen: Hash und Upload brauchen die
+           Bytes (Render-to-Texture). */
+        if (g_pub_used) pub_access_l(st->guest_mem + t->offset, t->bytes, 0, "textur");
         idx = texslot_find(t);
         if (idx < 0) {
             idx = texslot_alloc(t, i);
@@ -2521,7 +2601,7 @@ static void bind_textures(const HwDrawState *st)
                 continue;
             }
             s->valid = 1;
-            s->hash = fnv1a(st->guest_mem + t->offset, t->bytes);
+            s->hash = fnv1a(gv(st->guest_mem + t->offset), t->bytes);
             s->list_seen = g_list_serial;
             s->gen_seen = st->tex_generation;
             s->stale = 0;
@@ -2531,7 +2611,7 @@ static void bind_textures(const HwDrawState *st)
             if (s->gen_seen != st->tex_generation || s->stale ||
                 s->list_seen != g_list_serial) {
                 unsigned long long th = tex_diag_on() ? hw_now_us() : 0ull;
-                uint64_t h = fnv1a(st->guest_mem + t->offset, t->bytes);
+                uint64_t h = fnv1a(gv(st->guest_mem + t->offset), t->bytes);
                 if (th) g_dg_hash_us += hw_now_us() - th;
                 if (s->hash != h) {
                     if (!texslot_upload(s, st, t)) {
@@ -2910,13 +2990,13 @@ static void surf_attach(const HwDrawState *st)
     if (g_tgt_reused && sf->cvalid && clen != 0u && clen == sf->clen) {
         ch = sf->chash;
     } else if (clen) {
-        ch = fnv1a(st->color_mem, clen);
+        ch = fnv1a(gv(st->color_mem), clen);
     }
     if (s > 1) {
         if (g_tgt_reused && sf->dvalid && dlen != 0u && dlen == sf->dlen)
             dh = sf->dhash;
         else if (dlen)
-            dh = fnv1a(st->depth_mem, dlen);
+            dh = fnv1a(gv(st->depth_mem), dlen);
     }
     if (!(sf->cvalid && clen != 0u && clen == sf->clen && ch == sf->chash)) {
         if (s > 1) {
@@ -2953,16 +3033,20 @@ static void surf_attach(const HwDrawState *st)
     }
 }
 
-/* Nach dem Rueckschreiben: Oberflaeche und Gast stimmen ueberein. */
-static void surf_after_flush(int depth_written)
+/* Nach dem Veroeffentlichen (hw_publish_l): Oberflaeche und Gast stimmen
+ * ueberein, sobald die Ergebnisse cid (Farbe) bzw. did (Tiefe, 0 = nicht
+ * geschrieben) im Gast stehen. Die Hashes chash/dhash bildet pub_post erst
+ * dann aus den Gastbytes (bis dahin sind die Seiten geschuetzt, also
+ * unveraendert). */
+static void surf_after_publish(unsigned long long cid, unsigned long long did)
 {
     HwSurf *sf = g_cur_surf;
-    uint32_t clen, dlen;
     if (sf == NULL || !sf->valid) return;
     if (!sf->shown) {               /* siehe surf_attach */
         sf->hr_skipped = 0;
         sf->cvalid = 0;
         sf->dvalid = 0;
+        sf->cpend = sf->dpend = 0;
         sf->last_use = ++g_surf_clock;
         return;
     }
@@ -2975,18 +3059,17 @@ static void surf_after_flush(int depth_written)
         sf->hr_skipped = 0;
         sf->cvalid = 0;
         sf->dvalid = 0;
+        sf->cpend = sf->dpend = 0;
         sf->last_use = ++g_surf_clock;
         return;
     }
-    clen = surf_color_len(&g_state, g_target_w, g_target_h);
-    sf->chash = clen ? fnv1a(g_state.color_mem, clen) : 0;
-    sf->clen = clen;
-    sf->cvalid = (clen != 0u);
-    if (depth_written && g_scale > 1) {
-        dlen = surf_depth_len(&g_state, g_target_w, g_target_h);
-        sf->dhash = dlen ? fnv1a(g_state.depth_mem, dlen) : 0;
-        sf->dlen = dlen;
-        sf->dvalid = (dlen != 0u);
+    sf->clen = surf_color_len(&g_state, g_target_w, g_target_h);
+    sf->cvalid = (sf->clen != 0u);
+    sf->cpend = cid;
+    if (did != 0ull && g_scale > 1) {
+        sf->dlen = surf_depth_len(&g_state, g_target_w, g_target_h);
+        sf->dvalid = (sf->dlen != 0u);
+        sf->dpend = did;
     }
     sf->last_use = ++g_surf_clock;
 }
@@ -3309,7 +3392,8 @@ void hw_display_transfer(const unsigned char *src, const unsigned char *dst,
         sf->shown = 1;
         goto cpu;
     }
-    if (!sf->cvalid || fnv1a(src, sf->clen) != sf->chash) goto cpu;
+    if (sf->cvalid) pub_access_l(src, sf->clen, 0, "transfer");
+    if (!sf->cvalid || fnv1a(gv(src), sf->clen) != sf->chash) goto cpu;
     len = ow * oh * fb_fmt_bpp(out_fmt);
     for (i = 0; i < HW_DISP_N; i++)
         if (g_disp[i].tex && g_disp[i].dst == dst) { d = &g_disp[i]; break; }
@@ -3341,7 +3425,8 @@ void hw_display_transfer(const unsigned char *src, const unsigned char *dst,
     d->fmt = out_fmt;
     d->ow = ow;
     d->oh = oh;
-    d->hash = fnv1a(dst, len);
+    pub_access_l(dst, len, 2, "transfer_ziel");
+    d->hash = fnv1a(gv(dst), len);
     d->valid = 1;
     d->last_use = ++g_surf_clock;
     g_disp_gpu++;
@@ -3366,7 +3451,8 @@ void *hw_display_lookup(const unsigned char *ptr, uint32_t stride, uint32_t fmt,
         HwDisp *d = &g_disp[i];
         if (!d->valid || d->dst != ptr || d->fmt != (fmt & 7u)) continue;
         if (d->ow != (uint32_t)rows || d->oh < (uint32_t)columns) continue;
-        if (fnv1a(ptr, d->len) != d->hash) return NULL;
+        pub_access_l(ptr, d->len, 0, "anzeige");
+        if (fnv1a(gv(ptr), d->len) != d->hash) return NULL;
         if (tex_w) *tex_w = d->tw;
         if (tex_h) *tex_h = d->th;
         return d->srv;
@@ -3763,7 +3849,7 @@ static int hw_begin_draw_impl(const HwDrawState *st) {
         /* Bei dirty hat der Software-Pfad (oder der Test) den Gastpuffer
            geaendert; dann darf der alte GPU-Stand nicht zurueckgeschrieben
            werden, sondern wird verworfen und neu aus dem Gast geladen. */
-        if (g_have_state && !g_guest_dirty && g_rendered) hw_flush_to_guest();
+        if (g_have_state && !g_guest_dirty && g_rendered) hw_publish_l();
         {
             unsigned long long tl = tex_diag_on() ? hw_now_us() : 0ull;
             int ok = create_targets(st);
@@ -3972,6 +4058,26 @@ static int hw_triangles_impl(const HwVertex *v, int n) {
     for (i = 0; i < n; i++) {
         if (v[i].pos[3] == 0.0f) return 0;
     }
+    {
+        /* Beruehrte Zeilen wie cov_setup (Viewport-Abbildung), mit einer
+           Zeile Rand; nicht endliche Werte -> ganzes Ziel. */
+        const HwDrawState *st = &g_state;
+        float lo = 1e30f, hi = -1e30f;
+        for (i = 0; i < n; i++) {
+            float fy = (v[i].pos[1] / v[i].pos[3] + 1.0f) * st->viewport_half_h +
+                       (float)st->viewport_corner_y;
+            if (fy < lo) lo = fy;
+            if (fy > hi) hi = fy;
+        }
+        if (lo == lo && hi == hi && lo > -1e7f && hi < 1e7f) {
+            int y0 = (int)floorf(lo) - 1, y1 = (int)ceilf(hi) + 1;
+            if (y0 < g_dirty_y0) g_dirty_y0 = y0;
+            if (y1 > g_dirty_y1) g_dirty_y1 = y1;
+        } else {
+            g_dirty_y0 = 0;
+            g_dirty_y1 = g_target_h - 1;
+        }
+    }
     if (g_cov_track) {
         /* Dreieck fuer Dreieck: bei Ueberschneidung mit dem laufenden
            Batch erst zeichnen (neue Momentaufnahme), dann anhaengen. */
@@ -4008,36 +4114,148 @@ static int hw_triangles_impl(const HwVertex *v, int n) {
     return 1;
 }
 
-static int hw_flush_to_guest_l(void) {
-    unsigned long long t0 = 0;
-    D3D11_MAPPED_SUBRESOURCE cm, dm;
-    unsigned char *cbase, *dbase;
-    uint32_t cbpp, h, w;
+/* ---- Veroeffentlichen und Ruecklesen bei Bedarf (Arbeitspaket 10) ------
+ * Bisher las hw_flush_to_guest nach jeder Kommandoliste das Ziel synchron
+ * zurueck: CopyResource in die Staging-Textur und Map(READ), das auf die GPU
+ * wartet. Jeder Stillstand der GPU (Wechsel der Leistungsstufe) kam so direkt
+ * im Spiel an. Jetzt veroeffentlicht hw_publish_l die Ergebnisse nur:
+ *   - Kopie in die Staging-Textur des Ziels (GPU-Befehl, kein Warten),
+ *   - je Teil (Farbe, Tiefe/Stencil) ein Eintrag HwPub,
+ *   - Seitenschutz PAGE_NOACCESS auf den Gastbytes des Teils.
+ * Zurueckgelesen (Map, Bytes in den Gast) wird erst, wenn jemand die Bytes
+ * braucht - wie Azahars Rasterizer-Cache, der Seiten mit GPU-Inhalt als
+ * RasterizerCachedMemory markiert und bei jedem CPU-Zugriff FlushRegion
+ * ausfuehrt:
+ *   - bekannte Leser/Schreiber melden sich vorher (hw_guest_access):
+ *     Transfers, DMA, Dateizugriffe, Neuladen eines Ziels, Texturen,
+ *     Software-Draws, Anzeige;
+ *   - jeder andere Zugriff (Gastcode, Dienste) loest eine Zugriffsverletzung
+ *     aus; pub_veh liest die betroffenen Eintraege zurueck und setzt die
+ *     Ausfuehrung fort (Lesen und Schreiben: ein Schreibzugriff darf nicht
+ *     spaeter vom Rueckschreiben ueberschrieben werden);
+ *   - ein MemoryFill, der einen Teil vollstaendig ueberschreibt, verwirft ihn
+ *     ohne Lesen (die Bytes waeren ohnehin weg).
+ * Geschrieben wird ueber eine zweite Ansicht desselben Gastspeichers
+ * (hw_set_guest_alias): die Seiten bleiben geschuetzt, bis alle Bytes stehen,
+ * kein anderer Thread sieht einen halben Stand. Ohne Zweitansicht (z. B.
+ * Selbsttests) wird beim Veroeffentlichen sofort zurueckgelesen (alter
+ * Ablauf). Eine weitere Veroeffentlichung desselben Ziels vor dem Lesen
+ * ersetzt den Inhalt der Staging-Textur (niemand hat den alten Stand
+ * gesehen: jeder Zugriff haette ihn gelesen).
+ * P3D (gpu.c): veroeffentlicht wird, bevor der Interrupt gemeldet wird; jeder
+ * Zugriff danach sieht das fertige Ergebnis.
+ * Bitgleich: es entstehen dieselben Gastbytes wie beim synchronen
+ * Rueckschreiben, nur spaeter. */
+typedef struct {
+    int used;
+    int part;                       /* 0 Farbe, 1 Tiefe/Stencil */
+    unsigned long long id;
+    HwDrawState st;                 /* Formate/Groessen des Ziels */
+    int w, h;
+    unsigned char *mem;             /* Gastbytes des Teils (Hauptansicht) */
+    uint32_t len;
+    ID3D11Texture2D *stage;         /* AddRef */
+    uintptr_t plo, phi;             /* geschuetzte Seiten (nur asynchron) */
+    uint32_t dlo, dhi;              /* veraenderte Bytes [dlo, dhi) ab mem */
+    unsigned long long t_pub;
+} HwPub;
+#define HW_PUB_N 16
+static HwPub g_pub[HW_PUB_N];
+static unsigned long long g_pub_next = 1;
+static PVOID g_pub_veh;
+static uintptr_t g_page = 4096;
+/* Diagnose (HLE_RBTRACE): Veroeffentlichungen, Lesungen je Anlass, Warten. */
+static int g_rbt = -1;
+static unsigned long long g_rb_pub, g_rb_drop, g_rb_t0;
+typedef struct { char why[64]; unsigned long long n, wait_us, delay_us; } HwRbStat;
+static HwRbStat g_rbs[32];
+typedef BOOL (WINAPI *HwSymInitFn)(HANDLE, PCSTR, BOOL);
+typedef BOOL (WINAPI *HwSymFromAddrFn)(HANDLE, DWORD64, PDWORD64, void *);
+static HwSymFromAddrFn g_sym_from;
+
+static int rbt_on(void)
+{
+    if (g_rbt < 0) {
+        const char *e = getenv("HLE_RBTRACE");
+        g_rbt = (e && *e && *e != '0') ? 1 : 0;
+    }
+    return g_rbt;
+}
+
+static void rbt_stat(const char *why, unsigned long long wait_us, unsigned long long delay_us)
+{
+    int k;
+    for (k = 0; k < 32; k++)
+        if (g_rbs[k].n == 0 || strcmp(g_rbs[k].why, why) == 0) break;
+    if (k == 32) return;
+    if (g_rbs[k].n == 0) snprintf(g_rbs[k].why, sizeof(g_rbs[k].why), "%s", why);
+    g_rbs[k].n++;
+    g_rbs[k].wait_us += wait_us;
+    g_rbs[k].delay_us += delay_us;
+}
+
+/* Alle 5 s: Veroeffentlichungen, verworfene und gelesene Eintraege (Anlass,
+ * Zahl, Warten auf die GPU, mittlerer Abstand zur Veroeffentlichung). */
+static void rbt_report(void)
+{
+    unsigned long long now = hw_now_us();
+    int k;
+    if (g_rb_t0 == 0ull) g_rb_t0 = now;
+    if (now - g_rb_t0 < 5000000ull) return;
+    g_rb_t0 = now;
+    printf("[rbtrace] veroeffentlicht=%llu verworfen=%llu offen=%d\n", g_rb_pub, g_rb_drop,
+           g_pub_used);
+    for (k = 0; k < 32 && g_rbs[k].n; k++)
+        printf("[rbtrace]   gelesen %s n=%llu warten_ms=%llu abstand_us=%llu\n", g_rbs[k].why,
+               g_rbs[k].n, g_rbs[k].wait_us / 1000ull, g_rbs[k].delay_us / g_rbs[k].n);
+    fflush(stdout);
+    memset(g_rbs, 0, sizeof(g_rbs));
+    g_rb_pub = g_rb_drop = 0;
+}
+
+static int pub_live(unsigned long long id)
+{
+    int i;
+    if (id == 0ull || g_pub_used == 0) return 0;
+    for (i = 0; i < HW_PUB_N; i++)
+        if (g_pub[i].used && g_pub[i].id == id) return 1;
+    return 0;
+}
+
+static void pub_prot(uintptr_t lo, uintptr_t hi, DWORD prot)
+{
+    DWORD old;
+    if (hi > lo) VirtualProtect((void *)lo, (SIZE_T)(hi - lo), prot, &old);
+}
+
+/* Schutz von e aufheben; Seiten, die ein anderer lebender Eintrag teilt,
+ * bleiben geschuetzt. */
+static void pub_unprotect(HwPub *e)
+{
+    int i;
+    if (e->phi <= e->plo) return;
+    pub_prot(e->plo, e->phi, PAGE_READWRITE);
+    for (i = 0; i < HW_PUB_N; i++) {
+        HwPub *f = &g_pub[i];
+        uintptr_t lo, hi;
+        if (!f->used || f == e || f->phi <= f->plo) continue;
+        lo = f->plo > e->plo ? f->plo : e->plo;
+        hi = f->phi < e->phi ? f->phi : e->phi;
+        if (hi > lo) pub_prot(lo, hi, PAGE_NOACCESS);
+    }
+    e->plo = e->phi = 0;
+}
+
+/* Farbziel (RGBA8-Zeilen, D3D-Orientierung) ins PICA-Format nach st->color_mem:
+ * 8x8-Morton-Kacheln, Zeilen von unten nach oben (wie p_fb_write). */
+static void color_to_guest(const HwDrawState *st, uint32_t w, uint32_t h,
+                           const unsigned char *cbase, uint32_t pitch)
+{
+    uint32_t cbpp = fmt_bpp(st->color_format);
     int x, y;
-
-    if (!g_ready || !g_have_state) return 0;
-    if (!g_rendered) return 0;
-    if (!g_color_tex || !g_color_stage || g_target_w <= 0 || g_target_h <= 0)
-        return 0;
-    pend_flush();
-    w = (uint32_t)g_target_w;
-    h = (uint32_t)g_target_h;
-    cbpp = fmt_bpp(g_state.color_format);
-    t0 = hw_now_us();       /* Rueckleseteil immer gemessen (HLE_GXSTAT) */
-
-    ID3D11DeviceContext_CopyResource(g_ctx, (ID3D11Resource *)g_color_stage,
-                                     (ID3D11Resource *)g_color_tex);
-    if (FAILED(ID3D11DeviceContext_Map(g_ctx, (ID3D11Resource *)g_color_stage, 0,
-                                       D3D11_MAP_READ, 0, &cm)))
-        return 0;
-    if (t0) g_dg_wait_us += hw_now_us() - t0;
-    cbase = (unsigned char *)cm.pData;
-
-    /* Farbpuffer: PICA kachelt 8x8-Morton und legt die Zeilen von unten
-       nach oben (y' = height-1-y), wie p_fb_write im Software-Pfad. */
-    if (g_state.color_mem != NULL && g_state.color_format == 0u &&
-        (w & 7u) == 0u && (h & 7u) == 0u &&
-        (uint64_t)w * h * 4u <= g_state.color_size) {
+    if (st->color_mem == NULL) return;
+    if (st->color_format == 0u && (w & 7u) == 0u && (h & 7u) == 0u &&
+        (uint64_t)w * h * 4u <= st->color_size) {
         /* RGBA8 (Gast: A,B,G,R je Pixel) ohne Bereichspruefung je Pixel:
            das ganze Ziel liegt im Gastpuffer. Je 8er-Kachelzeile sind die
            Morton-Offsets xlut[x&7] fest; Ergebnis bitgleich zur
@@ -4046,8 +4264,8 @@ static int hw_flush_to_guest_l(void) {
         static const uint32_t ylut[8] = {0x00, 0x02, 0x08, 0x0A, 0x20, 0x22, 0x28, 0x2A};
         for (y = 0; y < (int)h; y++) {
             uint32_t yp = h - 1u - (uint32_t)y;
-            const uint32_t *row = (const uint32_t *)(cbase + (size_t)y * cm.RowPitch);
-            unsigned char *dst = g_state.color_mem +
+            const uint32_t *row = (const uint32_t *)(cbase + (size_t)y * pitch);
+            unsigned char *dst = st->color_mem +
                                  ((size_t)(yp & ~7u) * w + ylut[yp & 7u]) * 4u;
             uint32_t tx;
             for (tx = 0; tx < w; tx += 8u) {
@@ -4061,49 +4279,374 @@ static int hw_flush_to_guest_l(void) {
                 }
             }
         }
-    } else if (g_state.color_mem != NULL) {
-        for (y = 0; y < (int)h; y++) {
-            uint32_t yp = h - 1u - (uint32_t)y;
-            const unsigned char *row = cbase + (size_t)y * cm.RowPitch;
-            for (x = 0; x < (int)w; x++) {
-                uint32_t off = p_morton_offset((uint32_t)x, yp, cbpp) +
-                               (yp & ~7u) * w * cbpp;
-                unsigned char px[4];
-                if ((size_t)off + cbpp > g_state.color_size) continue;
-                px[0] = row[x * 4 + 0]; px[1] = row[x * 4 + 1];
-                px[2] = row[x * 4 + 2]; px[3] = row[x * 4 + 3];
-                color_encode(g_state.color_mem + off, g_state.color_format, px);
+        return;
+    }
+    for (y = 0; y < (int)h; y++) {
+        uint32_t yp = h - 1u - (uint32_t)y;
+        const unsigned char *row = cbase + (size_t)y * pitch;
+        for (x = 0; x < (int)w; x++) {
+            uint32_t off = p_morton_offset((uint32_t)x, yp, cbpp) +
+                           (yp & ~7u) * w * cbpp;
+            unsigned char px[4];
+            if ((size_t)off + cbpp > st->color_size) continue;
+            px[0] = row[x * 4 + 0]; px[1] = row[x * 4 + 1];
+            px[2] = row[x * 4 + 2]; px[3] = row[x * 4 + 3];
+            color_encode(st->color_mem + off, st->color_format, px);
+        }
+    }
+}
+
+/* Staging-Inhalt von e in den Gast schreiben (Map wartet auf die GPU). */
+static int pub_write(HwPub *e, unsigned long long *wait_us)
+{
+    D3D11_MAPPED_SUBRESOURCE m;
+    HwDrawState st = e->st;
+    unsigned char *dst = e->mem;
+    unsigned long long t0 = hw_now_us(), dt;
+    if (g_gm_alias != NULL) dst = g_gm_alias + (e->mem - g_gm_base);
+    if (FAILED(ID3D11DeviceContext_Map(g_ctx, (ID3D11Resource *)e->stage, 0,
+                                       D3D11_MAP_READ, 0, &m)))
+        return 0;
+    dt = hw_now_us() - t0;
+    g_dg_wait_us += dt;
+    if (wait_us) *wait_us = dt;
+    if (e->part == 0) {
+        st.color_mem = dst;
+        color_to_guest(&st, (uint32_t)e->w, (uint32_t)e->h, (const unsigned char *)m.pData,
+                       m.RowPitch);
+    } else {
+        st.depth_mem = dst;
+        depth_to_guest(&st, (const unsigned char *)m.pData, m.RowPitch, e->w, e->h);
+    }
+    ID3D11DeviceContext_Unmap(g_ctx, (ID3D11Resource *)e->stage, 0);
+    return 1;
+}
+
+/* Nach Lesen (resolved = 1) bzw. Verwerfen (0): Besitzer nachfuehren.
+ * Aktuelles Ziel und Zielcache: Schattenkopie des Teils = jetzige Gastbytes
+ * (wie shadow_capture nach dem frueheren Rueckschreiben); beim Verwerfen ist
+ * der GPU-Inhalt veraltet -> Ziel neu laden. Oberflaechen: Hash bilden bzw.
+ * ungueltig. */
+static void pub_post(HwPub *e, int resolved)
+{
+    int i, p = e->part;
+    if (g_pend_id[p] == e->id) {
+        g_pend_id[p] = 0;
+        if (!resolved) {
+            g_sh_valid = 0;
+        } else if (g_have_state && !g_sh_valid && !pub_live(g_pend_id[1 - p])) {
+            shadow_capture();
+        } else if (g_sh_valid) {
+            if (p == 0 && g_sh_color_len != 0u && g_sh_color_len <= e->len)
+                memcpy(g_sh_color, gv(e->mem), g_sh_color_len);
+            if (p == 1 && g_sh_depth_len != 0u && g_sh_depth_len <= e->len)
+                memcpy(g_sh_depth, gv(e->mem), g_sh_depth_len);
+        }
+    }
+    for (i = 0; i < HW_TGT_N; i++) {
+        HwTgt *t = &g_tgt[i];
+        if (!t->used || t->pend[p] != e->id) continue;
+        t->pend[p] = 0;
+        if (!resolved) {
+            t->sh_valid = 0;
+            t->content_ok = 0;
+        } else if (t->sh_valid) {
+            if (p == 0 && t->sh_color_len != 0u && t->sh_color_len <= e->len)
+                memcpy(t->sh_color, gv(e->mem), t->sh_color_len);
+            if (p == 1 && t->sh_depth_len != 0u && t->sh_depth_len <= e->len)
+                memcpy(t->sh_depth, gv(e->mem), t->sh_depth_len);
+        }
+    }
+    for (i = 0; i < HW_SURF_N; i++) {
+        HwSurf *sf = &g_surf[i];
+        if (!sf->valid) continue;
+        if (p == 0 && sf->cpend == e->id) {
+            sf->cpend = 0;
+            if (resolved && sf->clen != 0u && sf->clen <= e->len) sf->chash = fnv1a(gv(e->mem), sf->clen);
+            else sf->cvalid = 0;
+        }
+        if (p == 1 && sf->dpend == e->id) {
+            sf->dpend = 0;
+            if (resolved && sf->dlen != 0u && sf->dlen <= e->len) sf->dhash = fnv1a(gv(e->mem), sf->dlen);
+            else sf->dvalid = 0;
+        }
+    }
+}
+
+static void pub_free(HwPub *e)
+{
+    if (e->stage) ID3D11Texture2D_Release(e->stage);
+    memset(e, 0, sizeof(*e));
+    g_pub_used--;
+}
+
+static void pub_resolve(HwPub *e, const char *why)
+{
+    unsigned long long wt = 0;
+    unsigned long long delay = hw_now_us() - e->t_pub;
+    pub_write(e, &wt);
+    pub_unprotect(e);
+    pub_post(e, 1);
+    if (rbt_on()) rbt_stat(why, wt, delay);
+    pub_free(e);
+}
+
+static void pub_drop(HwPub *e)
+{
+    pub_unprotect(e);
+    pub_post(e, 0);
+    g_rb_drop++;
+    pub_free(e);
+}
+
+/* Zugriff auf [p, p+len): mode 0 = lesen (nur Eintraege, deren veraenderte
+ * Bytes [dlo, dhi) den Bereich ueberlappen, zurueckschreiben: ausserhalb
+ * stehen im Gast schon dieselben Bytes), mode 2 = teilweise schreiben (jeder
+ * ueberlappende Eintrag zuerst zurueck, sonst ueberschriebe ihn das spaetere
+ * Rueckschreiben), mode 1 = vollstaendig ueberschreiben (ganz abgedeckte
+ * Teile verwerfen, angeschnittene zurueckschreiben). Bytegenau: der
+ * Aufrufer greift danach ueber die Zweitansicht zu (gv, hw_guest_access),
+ * Seiten, die nur ein Nachbarziel teilt, bleiben geschuetzt und dessen
+ * Ergebnis ausstehend. */
+static void pub_access_l(const unsigned char *p, uint64_t len, int mode, const char *why)
+{
+    uintptr_t lo, hi;
+    int i;
+    if (g_pub_used == 0 || p == NULL || len == 0u) return;
+    lo = (uintptr_t)p;
+    hi = (uintptr_t)p + (uintptr_t)len;
+    for (i = 0; i < HW_PUB_N; i++) {
+        HwPub *e = &g_pub[i];
+        uintptr_t elo, ehi;
+        if (!e->used) continue;
+        elo = (uintptr_t)e->mem;
+        ehi = (uintptr_t)e->mem + e->len;
+        if (mode == 0) {
+            if (e->dhi <= e->dlo) continue;     /* nichts veraendert */
+            elo = (uintptr_t)e->mem + e->dlo;
+            ehi = (uintptr_t)e->mem + e->dhi;
+        }
+        if (!(lo < ehi && elo < hi)) continue;
+        if (mode == 1 && (uintptr_t)p <= (uintptr_t)e->mem &&
+            (uintptr_t)e->mem + e->len <= (uintptr_t)p + (uintptr_t)len)
+            pub_drop(e);
+        else
+            pub_resolve(e, why);
+    }
+}
+
+static void pub_resolve_all_l(const char *why)
+{
+    int i;
+    for (i = 0; i < HW_PUB_N && g_pub_used; i++)
+        if (g_pub[i].used) pub_resolve(&g_pub[i], why);
+}
+
+/* Diagnose: Funktionsname des Zugriffs (dbghelp erst bei HLE_RBTRACE). */
+static void rbt_sym(DWORD64 rip, char *out, size_t n)
+{
+    struct { ULONG SizeOfStruct, TypeIndex; ULONG64 Reserved[2]; ULONG Index, Size;
+             ULONG64 ModBase; ULONG Flags; ULONG64 Value, Address; ULONG Register, Scope,
+             Tag, NameLen, MaxNameLen; char Name[128]; } si;
+    DWORD64 d = 0;
+    static int init;
+    if (!init) {
+        HMODULE h = LoadLibraryA("dbghelp.dll");
+        init = 1;
+        if (h) {
+            HwSymInitFn fi = (HwSymInitFn)(void *)GetProcAddress(h, "SymInitialize");
+            char dir[MAX_PATH], *sl;
+            g_sym_from = (HwSymFromAddrFn)(void *)GetProcAddress(h, "SymFromAddr");
+            GetModuleFileNameA(NULL, dir, MAX_PATH);
+            sl = strrchr(dir, 0x5C);
+            if (sl) *sl = 0;
+            if (fi) fi(GetCurrentProcess(), dir, TRUE);
+        }
+    }
+    memset(&si, 0, sizeof(si));
+    si.SizeOfStruct = 88;
+    si.MaxNameLen = 127;
+    if (g_sym_from && g_sym_from(GetCurrentProcess(), rip, &d, &si))
+        snprintf(out, n, "zugriff:%s", si.Name);
+    else
+        snprintf(out, n, "zugriff:?%llX", (unsigned long long)rip);
+}
+
+/* Zugriffsverletzung auf einer geschuetzten Seite: betroffene Eintraege
+ * zurueckschreiben, Befehl wiederholen. Jeder Thread (Gast, GX-Worker,
+ * Fenster); hw_lock ist rekursiv. */
+static LONG CALLBACK pub_veh(EXCEPTION_POINTERS *ep)
+{
+    uintptr_t a;
+    int i, hit = 0;
+    char why[64];
+    MEMORY_BASIC_INFORMATION mbi;
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
+        ep->ExceptionRecord->NumberParameters < 2 || g_gm_base == NULL)
+        return EXCEPTION_CONTINUE_SEARCH;
+    a = (uintptr_t)ep->ExceptionRecord->ExceptionInformation[1];
+    if (a < (uintptr_t)g_gm_base || a >= (uintptr_t)g_gm_base + g_gm_size)
+        return EXCEPTION_CONTINUE_SEARCH;
+    snprintf(why, sizeof(why), "zugriff");
+    hw_lock_enter();
+    if (rbt_on()) rbt_sym((DWORD64)ep->ContextRecord->Rip, why, sizeof(why));
+    for (i = 0; i < HW_PUB_N; i++) {
+        HwPub *e = &g_pub[i];
+        if (e->used && a >= e->plo && a < e->phi) {
+            pub_resolve(e, why);
+            hit = 1;
+        }
+    }
+    hw_lock_leave();
+    if (hit) return EXCEPTION_CONTINUE_EXECUTION;
+    /* Ein anderer Thread hat den Eintrag inzwischen zurueckgeschrieben. */
+    if (VirtualQuery((void *)a, &mbi, sizeof(mbi)) == sizeof(mbi) &&
+        (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0)
+        return EXCEPTION_CONTINUE_EXECUTION;
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+/* Einen Teil des aktuellen Ziels veroeffentlichen; Rueckgabe Eintrags-Id. */
+static unsigned long long pub_add(int part, ID3D11Texture2D *stage, ID3D11Texture2D *src)
+{
+    HwPub *e = NULL;
+    int i;
+    uint64_t len;
+    unsigned char *mem = part ? g_state.depth_mem : g_state.color_mem;
+    uint32_t cap = part ? g_state.depth_size : g_state.color_size;
+    len = (uint64_t)g_target_w * (uint64_t)g_target_h *
+          (part ? depth_bpp(g_state.depth_format) : fmt_bpp(g_state.color_format));
+    if (len > cap) len = cap;
+    ID3D11DeviceContext_CopyResource(g_ctx, (ID3D11Resource *)stage, (ID3D11Resource *)src);
+    for (i = 0; i < HW_PUB_N; i++)
+        if (g_pub[i].used && g_pub[i].stage == stage && g_pub[i].mem == mem &&
+            g_pub[i].part == part) { e = &g_pub[i]; break; }
+    if (e == NULL) {
+        /* Aeltere Eintraege fuer dieselben Bytes (anderes D3D-Ziel, z. B.
+           nach Verdraengen aus dem Zielcache): ganz ueberdeckte sind
+           ueberholt (niemand hat sie gesehen) und fallen weg, angeschnittene
+           zuerst zurueckschreiben - sonst entschiede die Tabellenreihenfolge,
+           welcher Stand zuletzt im Gast landet. */
+        for (i = 0; i < HW_PUB_N; i++) {
+            HwPub *o = &g_pub[i];
+            if (!o->used || !(o->mem < mem + len && mem < o->mem + o->len)) continue;
+            if (mem <= o->mem && o->mem + o->len <= mem + len) pub_drop(o);
+            else pub_resolve(o, "ueberholt");
+        }
+        for (i = 0; i < HW_PUB_N; i++)
+            if (!g_pub[i].used) { e = &g_pub[i]; break; }
+        if (e == NULL) {
+            HwPub *old = &g_pub[0];
+            for (i = 1; i < HW_PUB_N; i++)
+                if (g_pub[i].t_pub < old->t_pub) old = &g_pub[i];
+            pub_resolve(old, "tabelle_voll");
+            e = old;
+        }
+        memset(e, 0, sizeof(*e));
+        e->used = 1;
+        e->part = part;
+        e->id = g_pub_next++;
+        e->stage = stage;
+        ID3D11Texture2D_AddRef(stage);
+        g_pub_used++;
+        e->mem = mem;
+        e->len = (uint32_t)len;
+        if (g_gm_alias != NULL && len != 0u) {
+            e->plo = (uintptr_t)mem & ~(g_page - 1);
+            e->phi = ((uintptr_t)mem + (uintptr_t)len + g_page - 1) & ~(g_page - 1);
+            pub_prot(e->plo, e->phi, PAGE_NOACCESS);
+        }
+    }
+    e->st = g_state;
+    e->w = g_target_w;
+    e->h = g_target_h;
+    e->t_pub = hw_now_us();
+    {
+        /* Veraenderte Zeilen -> Bytes: Zeile y liegt bei y' = h-1-y im
+           8-Zeilen-Band (y'/8), Baender liegen hintereinander. */
+        int y0 = g_dirty_y0 < 0 ? 0 : g_dirty_y0;
+        int y1 = g_dirty_y1 > g_target_h - 1 ? g_target_h - 1 : g_dirty_y1;
+        if (y0 <= y1) {
+            uint64_t band = (uint64_t)g_target_w * 8u *
+                            (part ? depth_bpp(g_state.depth_format) : fmt_bpp(g_state.color_format));
+            uint64_t b0 = (uint64_t)(g_target_h - 1 - y1) / 8u;
+            uint64_t b1 = (uint64_t)(g_target_h - 1 - y0) / 8u;
+            uint64_t lo = b0 * band, hi = (b1 + 1u) * band;
+            if (hi > e->len) hi = e->len;
+            if (lo < hi) {
+                if (e->dhi <= e->dlo) { e->dlo = (uint32_t)lo; e->dhi = (uint32_t)hi; }
+                else {
+                    if (lo < e->dlo) e->dlo = (uint32_t)lo;
+                    if (hi > e->dhi) e->dhi = (uint32_t)hi;
+                }
             }
         }
     }
+    g_pend_id[part] = e->id;
+    return e->id;
+}
 
-    /* Tiefe/Stencil nur zurueckschreiben, wenn in diesem Ziel seit dem
-       letzten Flush tatsaechlich Tiefe oder Stencil geschrieben wurde. Das
+/* Ergebnisse des aktuellen Ziels gastsichtbar machen (siehe oben). Ohne
+ * Zweitansicht sofort zurueckschreiben. Rueckgabe 1, wenn etwas anstand. */
+static int hw_publish_l(void)
+{
+    unsigned long long cid = 0, did = 0;
+    int i;
+    if (!g_ready || !g_have_state) return 0;
+    if (!g_rendered) return 0;
+    if (!g_color_tex || !g_color_stage || g_target_w <= 0 || g_target_h <= 0)
+        return 0;
+    pend_flush();
+    if (g_state.color_mem != NULL) cid = pub_add(0, g_color_stage, g_color_tex);
+    /* Tiefe/Stencil nur, wenn in diesem Ziel seit der letzten
+       Veroeffentlichung tatsaechlich Tiefe oder Stencil geschrieben wurde. Das
        vermeidet verlustbehaftete D24-Umwege ueber D32_FLOAT. */
     if (g_depth_dirty && g_state.depth_mem != NULL &&
         g_depth_dsv_tex != NULL && g_depth_stage != NULL) {
-        ID3D11DeviceContext_CopyResource(g_ctx, (ID3D11Resource *)g_depth_stage,
-                                         (ID3D11Resource *)g_depth_dsv_tex);
-        if (SUCCEEDED(ID3D11DeviceContext_Map(g_ctx, (ID3D11Resource *)g_depth_stage, 0,
-                                           D3D11_MAP_READ, 0, &dm))) {
-            dbase = (unsigned char *)dm.pData;
-            depth_to_guest(&g_state, dbase, dm.RowPitch, (int)w, (int)h);
-            ID3D11DeviceContext_Unmap(g_ctx, (ID3D11Resource *)g_depth_stage, 0);
-        }
+        did = pub_add(1, g_depth_stage, g_depth_dsv_tex);
         g_depth_writes++;
     }
-    ID3D11DeviceContext_Unmap(g_ctx, (ID3D11Resource *)g_color_stage, 0);
-    surf_after_flush(g_depth_dirty && g_state.depth_mem != NULL);
+    surf_after_publish(cid, did);
+    g_dirty_y0 = 0x7FFFFFFF;
+    g_dirty_y1 = -1;
     g_flushes++;
     g_rendered = 0;
     g_depth_dirty = 0;
     g_guest_dirty = 0;
-    /* Render-to-Texture: der Gastpuffer ist jetzt neuer Texturinhalt. */
+    /* Render-to-Texture: der Gastpuffer ist (beim Lesen) neuer Texturinhalt. */
     gpu_pica_bump_tex_generation();
-    /* Der Gast entspricht jetzt dem D3D-Ziel; Schatten fuer hw_list_begin. */
-    shadow_capture();
-    if (t0) g_dg_flush_us += hw_now_us() - t0;
+    if (rbt_on()) { g_rb_pub++; rbt_report(); }
+    if (g_gm_alias == NULL) {
+        for (i = 0; i < HW_PUB_N; i++)
+            if (g_pub[i].used && (g_pub[i].id == cid || g_pub[i].id == did))
+                pub_resolve(&g_pub[i], "sofort");
+    } else {
+        /* Kopien sofort an die GPU uebergeben. */
+        ID3D11DeviceContext_Flush(g_ctx);
+    }
     return 1;
+}
+
+/* Frueherer synchroner Ablauf (Selbsttests, gpu_pica_flush_guest):
+ * veroeffentlichen und das aktuelle Ziel sofort zurueckschreiben. */
+static int hw_flush_to_guest_l(void)
+{
+    int r = hw_publish_l(), i;
+    for (i = 0; i < HW_PUB_N; i++)
+        if (g_pub[i].used && (g_pub[i].id == g_pend_id[0] || g_pub[i].id == g_pend_id[1]))
+            pub_resolve(&g_pub[i], "flush");
+    return r;
+}
+
+static void pub_release_all(void)
+{
+    int i;
+    for (i = 0; i < HW_PUB_N; i++) {
+        if (!g_pub[i].used) continue;
+        pub_unprotect(&g_pub[i]);
+        pub_free(&g_pub[i]);
+    }
+    g_pend_id[0] = g_pend_id[1] = 0;
 }
 
 static void hw_list_begin_l(void) {
@@ -4147,15 +4690,22 @@ static void hw_list_begin_l(void) {
         }
     }
     if (!g_ready || !g_have_state) return;
-    /* Ausstehende Ergebnisse zuerst in den Gast (falls ein Aufrufer den
-     * Listenanfang ohne Listenende erreicht hat); danach ist der Gast der
-     * gueltige Stand. */
-    if (g_rendered && !g_guest_dirty) hw_flush_to_guest();
+    /* Ausstehende Ergebnisse zuerst veroeffentlichen (falls ein Aufrufer den
+     * Listenanfang ohne Listenende erreicht hat); danach ist der Gast (bzw.
+     * das veroeffentlichte Ergebnis) der gueltige Stand. Ein noch nicht
+     * zurueckgelesener Teil ist geschuetzt und damit unveraendert: kein
+     * Vergleich (er wuerde die Bytes erst anfordern). */
+    if (g_rendered && !g_guest_dirty) hw_publish_l();
+    if (rbt_on()) rbt_report();
+    if (g_sh_valid) {
+        if (!pub_live(g_pend_id[0])) pub_access_l(g_state.color_mem, g_sh_color_len, 0, "liste");
+        if (!pub_live(g_pend_id[1])) pub_access_l(g_state.depth_mem, g_sh_depth_len, 0, "liste");
+    }
     if (!g_sh_valid ||
-        (g_sh_color_len != 0u && g_state.color_mem != NULL &&
-         memcmp(g_state.color_mem, g_sh_color, g_sh_color_len) != 0) ||
-        (g_sh_depth_len != 0u && g_state.depth_mem != NULL &&
-         memcmp(g_state.depth_mem, g_sh_depth, g_sh_depth_len) != 0)) {
+        (!pub_live(g_pend_id[0]) && g_sh_color_len != 0u && g_state.color_mem != NULL &&
+         memcmp(gv(g_state.color_mem), g_sh_color, g_sh_color_len) != 0) ||
+        (!pub_live(g_pend_id[1]) && g_sh_depth_len != 0u && g_state.depth_mem != NULL &&
+         memcmp(gv(g_state.depth_mem), g_sh_depth, g_sh_depth_len) != 0)) {
         /* Die Gast-CPU hat das Ziel zwischen zwei Listen veraendert (oder es
          * gibt keine gueltige Schattenkopie): Ziel konservativ verwerfen,
          * der naechste Draw laedt es neu aus dem Gast. */
@@ -4163,6 +4713,7 @@ static void hw_list_begin_l(void) {
         g_rendered = 0;
         g_guest_dirty = 0;
         shadow_invalidate();
+        g_pend_id[0] = g_pend_id[1] = 0;
         g_sync_reloads++;
     } else {
         g_sync_kept++;
@@ -4182,6 +4733,37 @@ void hw_invalidate_textures(void) { hw_lock_enter(); hw_invalidate_textures_l();
 void hw_invalidate_texture_range(uint32_t offset, uint32_t bytes)
 { hw_lock_enter(); hw_invalidate_texture_range_l(offset, bytes); hw_lock_leave(); }
 void hw_sync_guest(void) { hw_lock_enter(); hw_sync_guest_l(); hw_lock_leave(); }
+int hw_publish(void) { int r; hw_lock_enter(); r = hw_publish_l(); hw_lock_leave(); return r; }
+void hw_release_target(void) { hw_lock_enter(); hw_release_target_l(); hw_lock_leave(); }
+unsigned char *hw_guest_access(const unsigned char *p, uint64_t len, int mode, const char *why)
+{
+    unsigned char *r;
+    if (!g_hw_cs_init) return (unsigned char *)p;
+    hw_lock_enter();
+    pub_access_l(p, len, mode, why ? why : "extern");
+    r = gv(p);
+    hw_lock_leave();
+    return r;
+}
+/* Zweitansicht des Gastspeichers (main.c): base und alias zeigen auf
+ * dieselben Seiten. Erst damit wird asynchron veroeffentlicht. */
+void hw_set_guest_alias(unsigned char *base, unsigned char *alias, size_t size)
+{
+    SYSTEM_INFO si;
+    if (InterlockedCompareExchange(&g_hw_cs_init, 2, 0) == 0) {
+        InitializeCriticalSection(&g_hw_cs);
+        g_hw_cs_init = 1;
+    }
+    hw_lock_enter();
+    GetSystemInfo(&si);
+    if (si.dwPageSize != 0u) g_page = si.dwPageSize;
+    g_gm_base = base;
+    g_gm_alias = alias;
+    g_gm_size = size;
+    if (alias != NULL && g_pub_veh == NULL)
+        g_pub_veh = AddVectoredExceptionHandler(1, pub_veh);
+    hw_lock_leave();
+}
 
 /* HLSL-Quelltext uebersetzen (d3dcompiler wird erst mit dem HW-Renderer
  * geladen); Rueckgabe ID3DBlob* oder NULL. Fuer runtime/gpu/hw_present.c. */

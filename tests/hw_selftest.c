@@ -18,6 +18,7 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#include <windows.h>
 
 #include "arm_cpu.h"
 #include "gpu.h"
@@ -1722,6 +1723,73 @@ static void tf_draw(ArmCpu *c)
 
 /* Rendert die Szene bei Skala scale mit Filter filt: Gastbild nach guest,
  * Oberflaeche in interner Aufloesung nach hd (64x64 bei Skala 4). */
+/* Arbeitspaket 10: Veroeffentlichen ohne Warten. Mit Zweitansicht des
+ * Gastspeichers schuetzt hw_publish die Seiten des Ziels; der erste Zugriff
+ * (hier ein memcpy wie Gastcode) loest eine Zugriffsverletzung aus, der
+ * Handler schreibt das Ergebnis zurueck. Ein MemoryFill, der das Ziel ganz
+ * ueberschreibt, verwirft es ohne Lesen. Ergebnis jeweils bitgleich zum
+ * synchronen Rueckschreiben. */
+static void test_async(void)
+{
+    enum { SZ = 0x400000 };
+    static unsigned char ref[16 * 16 * 4], got[16 * 16 * 4];
+    HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_COMMIT,
+                                    0, SZ, NULL);
+    unsigned char *a = NULL, *b = NULL;
+    MEMORY_BASIC_INFORMATION mbi;
+    ArmCpu c2;
+    uint32_t size, fw[8];
+    int i, ok;
+    if (sec != NULL) {
+        a = (unsigned char *)MapViewOfFile(sec, FILE_MAP_ALL_ACCESS, 0, 0, SZ);
+        b = (unsigned char *)MapViewOfFile(sec, FILE_MAP_ALL_ACCESS, 0, 0, SZ);
+    }
+    check(a != NULL && b != NULL, "Asynchron: Gastspeicher mit Zweitansicht");
+    if (a == NULL || b == NULL) return;
+    memset(&c2, 0, sizeof(c2));
+    arm_cpu_init(&c2, a, SZ);
+    render(&c2, scene_b, 1, ref, sizeof(ref), 0u, 0, 16, 16);   /* synchron */
+
+    hw_set_guest_alias(a, b, SZ);
+    gpu_pica_reset();
+    gpu_pica_set_render_hw(1);
+    memset(a + FB, 0, sizeof(ref));
+    memset(a + DEPTH, 0xFF, 16 * 16 * 4);
+    size = scene_b(&c2);
+    gpu_run_pica_list(&c2, LIST, size);
+    ok = VirtualQuery(a + FB, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.Protect == PAGE_NOACCESS;
+    check(ok, "Asynchron: Listenende veroeffentlicht, Zielseiten geschuetzt");
+    memcpy(got, a + FB, sizeof(got));          /* Zugriffsverletzung -> Rueckschreiben */
+    check(memcmp(got, ref, sizeof(ref)) == 0, "Asynchron: erster Zugriff liest das Ergebnis bitgleich");
+    ok = VirtualQuery(a + FB, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.Protect == PAGE_READWRITE;
+    check(ok, "Asynchron: Schutz nach dem Zugriff aufgehoben");
+
+    /* Ueber hw_guest_access gemeldeter Zugriff (Zweitansicht, kein Fehler). */
+    gpu_pica_reset();
+    gpu_pica_set_render_hw(1);
+    memset(a + FB, 0, sizeof(ref));
+    gpu_run_pica_list(&c2, LIST, scene_b(&c2));
+    {
+        const unsigned char *v = hw_guest_access(a + FB, sizeof(got), 0, "test");
+        check(v == b + FB, "Asynchron: hw_guest_access liefert die Zweitansicht");
+        check(memcmp(v, ref, sizeof(ref)) == 0, "Asynchron: gemeldeter Zugriff liest das Ergebnis");
+    }
+
+    /* MemoryFill ueber das ganze Ziel: verwerfen statt lesen. */
+    gpu_pica_reset();
+    gpu_pica_set_render_hw(1);
+    gpu_run_pica_list(&c2, LIST, scene_b(&c2));
+    memset(fw, 0, sizeof(fw));
+    fw[1] = FB; fw[2] = 0x11223344u; fw[3] = FB + (uint32_t)sizeof(ref); fw[7] = 0x201u;
+    gpu_gsp_memory_fill_cmd(&c2, fw);
+    ok = VirtualQuery(a + FB, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.Protect == PAGE_READWRITE;
+    check(ok, "Asynchron: MemoryFill hebt den Schutz auf");
+    for (i = 0, ok = 1; i < (int)sizeof(ref); i += 4)
+        if (a[FB + i] != 0x44u || a[FB + i + 3] != 0x11u) ok = 0;
+    check(ok, "Asynchron: MemoryFill-Bytes bleiben (verworfenes Ergebnis schreibt nicht nach)");
+    hw_set_guest_alias(NULL, NULL, 0);
+}
+
 static int tf_render(ArmCpu *c, int scale, int filt, unsigned char *guest,
                      unsigned char *hd, int hd_cap, int *w, int *h)
 {
@@ -2500,6 +2568,7 @@ int main(int argc, char **argv) {
     }
 
     test_texture_filter(&c);
+    test_async();
 
     {
         unsigned long long nd = 0, nf = 0;

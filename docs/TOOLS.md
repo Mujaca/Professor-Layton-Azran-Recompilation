@@ -517,11 +517,22 @@ Achtung: die Zeitmessung je Draw/Dreieck kostet selbst spuerbar, fps mit
 GX-Befehlen und dazwischen, je Gast-Frame die Befehlszeit und die
 CPU-Zyklen des Worker-Threads (`QueryThreadCycleTime`), dazu `sperre_ms`
 (Warten auf `hw_lock`, Summe aller Threads: GX-Worker, Fenster, Gast) und `rueck_ms`
-(Warten auf die GPU beim Ruecklesen eines Ziels per Map); zusaetzlich
+(Warten auf die GPU beim Ruecklesen eines Ziels per Map; seit Arbeitspaket
+10 nur noch, wenn ein Verbraucher die Bytes braucht, auch ausserhalb des
+GX-Workers, z. B. Gastcode per Seitenschutz); zusaetzlich
 `[present]` wie bei `HLE_GTIME`. Viel `busy_ms` bei normalen Zyklen je
 Frame heisst: der Worker wartet. Gemessen nur je
 GX-Befehl, praktisch ohne eigene Kosten; die Zyklen haengen kaum an
 fremder Last und eignen sich fuer A/B-Vergleiche von CPU-Optimierungen),
+`HLE_RBTRACE=1` (Arbeitspaket 10, alle 5 s `[rbtrace]`: Zahl der
+veroeffentlichten GPU-Ergebnisse, davon ohne Lesen verworfen (MemoryFill
+ueberschreibt sie ganz), noch offene; je Anlass des Ruecklesens die Zahl,
+`warten_ms` auf die GPU und `abstand_us` seit der Veroeffentlichung. Anlaesse:
+`transfer_quelle`/`transfer_ziel`, `textur`, `memfill`, `dma_*`, `datei_*`,
+`ziel_laden`, `liste`, `anzeige`, `sw_pfad`, ...; Zugriffe ueber den
+Seitenschutz als `zugriff:<Funktion>` (Symbol per dbghelp aus der PDB neben
+port.exe, z. B. Gastcode). Zeigt, wer die Bytes eines Renderziels wirklich
+braucht; siehe docs/GAME_NOTES.md "Ruecklesen bei Bedarf"),
 `HLE_FTRACE=<datei>` (Zeitleiste im Speicher, beim Beenden als Text
 `<qpc> <art> <arg>` nach `<datei>`, erste Zeile `freq <qpc-Frequenz>`; Arten:
 1 Threadzustand (`arg` = Scheduler-Index << 8 | Zustand wie `ST_*` in
