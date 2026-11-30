@@ -48,7 +48,7 @@ Azahar-Referenz (`reports/azahar_trace.txt`) und meldet:
 
 Ab M4 sind Bildvergleiche zulässig, vorher nicht.
 
-## Stand und nächste Arbeitspakete (Stand 2026-11-30, master 7d908ef)
+## Stand und nächste Arbeitspakete (Stand 2026-11-30, master 3223bd8)
 
 | # | Stand | Beleg |
 |---|---|---|
@@ -207,7 +207,7 @@ Ab M4 sind Bildvergleiche zulässig, vorher nicht.
     Folgeschritt (vom Nutzer gewaehlt 2026-11-30): die zwei verbliebenen
     Wartestellen je Halbbild (CPU-DisplayTransfer auf dem Bildschirmziel,
     Textur ueber dem Figurenziel) ohne synchrones Ruecklesen bedienen.
-    Stand 2026-11-30 (Branch readback2, nicht gemergt): umgesetzt. Der
+    Stand 2026-11-30 (in master, Merge 3223bd8, Review-Fixes 66064ff): umgesetzt. Der
     DisplayTransfer aus einem ausstehenden Ziel wird selbst veroeffentlicht
     (GPU-Kopie der Quelle, gerechnet erst beim Lesen mit demselben Kern),
     Texturen ueber einem ausstehenden Ziel bekommen die Zeilen per Shader aus
