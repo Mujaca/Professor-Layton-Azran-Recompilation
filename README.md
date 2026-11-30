@@ -133,9 +133,10 @@ the newest log when reporting a bug. `--console` (or `[debug] console = 1` in
 ## Mods
 
 The port can load mods: replacement files (text, graphics, music, videos)
-and sandboxed Lua scripts (memory access, input, mouse). Mods are off by
-default; start with `--mods`. See the
-[Modding Guide](docs/MODDING_GUIDE.md).
+and sandboxed Lua scripts (memory access, input, mouse, function hooks).
+Mods are off by default; start with `--mods`. See the
+[Modding Guide](docs/MODDING_GUIDE.md); `mods-examples/` has an example
+mod that lets the magnifier in investigation mode follow the mouse.
 
 ## Repository layout
 
