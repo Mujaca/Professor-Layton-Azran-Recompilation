@@ -11,6 +11,7 @@
 #include "lua_host.h"
 #include "mod_hooks.h"
 #include "gpu.h"
+#include "hw_d3d11.h"
 #include "gsp_fb.h"
 #include "frame_clock.h"
 #include "dsp_hle.h"
@@ -330,6 +331,7 @@ static DWORD WINAPI gx_worker(LPVOID p) {
              * kaum an fremder Last, anders als Wandzeit). Nur je GX-Befehl
              * gemessen, damit die Messung selbst nichts kostet. */
             static uint64_t t_win, busy, idle_t0, idle, cyc_acc;
+            static unsigned long long lk0, rb0;
             static unsigned g_win0;
             uint64_t t0 = 0;
             ULONG64 c0 = 0;
@@ -353,14 +355,19 @@ static DWORD WINAPI gx_worker(LPVOID p) {
                 if (t_win == 0) { t_win = t1; g_win0 = g_gsp_guest_frames; }
                 if (t1 - t_win >= 5000000u) {
                     unsigned nf = g_gsp_guest_frames - g_win0;
+                    unsigned long long lk = 0, rb = 0;
+                    hw_diag_waits(&lk, &rb);
                     printf("[gxstat] gast=%u frames=%u busy_ms=%llu leer_ms=%llu von %llu "
-                           "busy_ms/frame=%.2f mzyklen/frame=%.2f\n",
+                           "busy_ms/frame=%.2f mzyklen/frame=%.2f sperre_ms=%llu rueck_ms=%llu\n",
                            g_gsp_guest_frames, nf,
                            (unsigned long long)(busy / 1000u),
                            (unsigned long long)(idle / 1000u),
                            (unsigned long long)((t1 - t_win) / 1000u),
                            nf ? (double)busy / 1000.0 / nf : 0.0,
-                           nf ? (double)cyc_acc / 1e6 / nf : 0.0);
+                           nf ? (double)cyc_acc / 1e6 / nf : 0.0,
+                           (lk - lk0) / 1000ull, (rb - rb0) / 1000ull);
+                    lk0 = lk;
+                    rb0 = rb;
                     fflush(stdout);
                     busy = idle = 0;
                     cyc_acc = 0;

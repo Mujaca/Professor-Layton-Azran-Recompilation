@@ -258,6 +258,9 @@ void hw_submit_stats(unsigned long long *batches, unsigned long long *submits);
  * hw_set_scale vor dem ersten Draw aufrufen (1..4, Standard 1). */
 void hw_set_scale(int s);
 int hw_scale(void);
+/* Diagnose (HLE_GXSTAT): Summen in us seit Start - Warten auf hw_lock
+ * (Bildausgabe haelt die Sperre) und auf das Ruecklesen von der GPU (Map). */
+void hw_diag_waits(unsigned long long *lock_us, unsigned long long *readback_us);
 /* Texturfilter nur fuer den Durchgang in interner Aufloesung (Skala >= 2,
  * docs/FRONTEND.md "Texturfilter"): wirkt, wo eine 2D-Textur vergroessert
  * gesampelt wird (ein Texel groesser als ein Ausgabepixel). Der native

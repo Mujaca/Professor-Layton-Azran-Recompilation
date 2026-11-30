@@ -461,7 +461,10 @@ static HwpChain *chain_for(HWND hwnd, int cw, int ch)
 static int pd_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("HLE_GTIME"); on = e && *e && *e != '0'; }
+    if (on < 0) {
+        const char *e = getenv("HLE_GTIME");
+        on = (e && *e && *e != '0') || getenv("HLE_GXSTAT") != NULL;
+    }
     return on;
 }
 

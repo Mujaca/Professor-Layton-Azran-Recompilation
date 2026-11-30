@@ -3386,6 +3386,12 @@ void *hw_d3d_device(void) { return g_dev; }
 void *hw_d3d_context(void) { return g_ctx; }
 int hw_scale(void) { return g_scale; }
 
+void hw_diag_waits(unsigned long long *lock_us, unsigned long long *readback_us)
+{
+    *lock_us = (unsigned long long)g_lock_wait_us;
+    *readback_us = g_dg_wait_us;
+}
+
 void hw_set_scale(int s)
 {
     if (s < 1) s = 1;
@@ -4017,7 +4023,7 @@ static int hw_flush_to_guest_l(void) {
     w = (uint32_t)g_target_w;
     h = (uint32_t)g_target_h;
     cbpp = fmt_bpp(g_state.color_format);
-    if (tex_diag_on()) t0 = hw_now_us();
+    t0 = hw_now_us();       /* Rueckleseteil immer gemessen (HLE_GXSTAT) */
 
     ID3D11DeviceContext_CopyResource(g_ctx, (ID3D11Resource *)g_color_stage,
                                      (ID3D11Resource *)g_color_tex);
