@@ -58,6 +58,13 @@ int gpu_gsp_submit_cmdlist_cmd(ArmCpu *c, uint32_t paddr, uint32_t size);
 void gpu_gsp_memory_fill_cmd(ArmCpu *c, const uint32_t *w);
 void gpu_gsp_display_transfer_cmd(ArmCpu *c, const uint32_t *w);
 void gpu_gsp_texture_copy_cmd(ArmCpu *c, const uint32_t *w);
+/* DisplayTransfer (Azahar SwBlitter::DisplayTransfer) von Puffer s (s_avail
+ * Bytes ab Quellanfang) nach d (d_avail Bytes ab Zielanfang, bei Flip+Crop
+ * bereits verschoben). Derselbe Kern wie der GX-Transfer; der HW-Renderer
+ * rechnet damit verzoegerte Transfers aus der GPU-Kopie der Quelle nach. */
+void gpu_pica_display_transfer_buf(const uint8_t *s, uint64_t s_avail, uint8_t *d,
+                                   uint64_t d_avail, uint32_t in_size, uint32_t out_size,
+                                   uint32_t flags);
 
 /* Vertex-Shader-Zustand (Tests/Diagnose): Float-Uniform idx/comp, ob ein
    Programm hochgeladen ist, und der zuletzt verarbeitete Vertex nach

@@ -5219,6 +5219,10 @@ static void p_encode_pixel(uint32_t fmt, uint8_t *p, GpuColor col) {
  * (8x8-Morton) Anordnung. Flags: Bit0 flip, Bit1 input_linear,
  * Bit2 crop_input_lines, Bit5 dont_swizzle, Bits8..10 input_format,
  * Bits12..14 output_format, Bits24..25 scaling. */
+void gpu_pica_display_transfer_buf(const uint8_t *s, uint64_t s_avail, uint8_t *d,
+                                   uint64_t d_avail, uint32_t in_size, uint32_t out_size,
+                                   uint32_t flags);
+
 /* Azahar SwBlitter::DisplayTransfer. Adressen sind bereits Gast-Linear-
  * Adressen (GSP/PICA-Transfers arbeiten mit physischen Adressen). */
 static void p_display_transfer_run(ArmCpu *c, uint32_t in_va, uint32_t out_va,
@@ -5230,10 +5234,9 @@ static void p_display_transfer_run(ArmCpu *c, uint32_t in_va, uint32_t out_va,
     const int flip = (flags & 1u) != 0u;
     const int in_linear = (flags & 2u) != 0u;
     const int crop = (flags & 4u) != 0u;
-    const int dont_swizzle = (flags & 0x20u) != 0u;
     const uint32_t scaling = (flags >> 24) & 3u;
     const int in_bpp = p_bpp(in_fmt), out_bpp = p_bpp(out_fmt);
-    uint32_t src, dst, hs, vs, ow, oh, y, x;
+    uint32_t src, dst;
 
     if (in_w == 0u || in_h == 0u || out_w == 0u || out_h == 0u) return;
     if (in_bpp == 0 || out_bpp == 0) {
@@ -5254,7 +5257,33 @@ static void p_display_transfer_run(ArmCpu *c, uint32_t in_va, uint32_t out_va,
         printf("[gspq] DisplayTransfer ausserhalb: %08X -> %08X\n", in_va, out_va);
         return;
     }
+    gpu_pica_display_transfer_buf(m + src, c->mem_size - src, m + dst, c->mem_size - dst,
+                                  in_size, out_size, flags);
+}
 
+/* Kern von p_display_transfer_run auf beliebigen Puffern: s zeigt auf den
+ * Quellanfang (s_avail lesbare Bytes), d auf den (bei Flip+Crop schon
+ * verschobenen) Zielanfang (d_avail Bytes). Die Pruefungen je Pixel gelten
+ * gegen diese Grenzen statt gegen das Gastspeicherende; mit s = Gast + src,
+ * s_avail = Speichergroesse - src (ebenso d) ist das genau der fruehere
+ * Ablauf. Der HW-Renderer ruft ihn beim verzoegerten DisplayTransfer
+ * (hw_d3d11.c "GPU-DisplayTransfer") mit der aus der GPU-Kopie
+ * rekonstruierten Quelle auf. Formate/Scaling muessen gueltig sein. */
+void gpu_pica_display_transfer_buf(const uint8_t *s, uint64_t s_avail, uint8_t *d,
+                                   uint64_t d_avail, uint32_t in_size, uint32_t out_size,
+                                   uint32_t flags)
+{
+    const uint32_t in_w = in_size & 0xFFFFu;
+    const uint32_t out_w = out_size & 0xFFFFu, out_h = (out_size >> 16) & 0xFFFFu;
+    const uint32_t in_fmt = (flags >> 8) & 7u, out_fmt = (flags >> 12) & 7u;
+    const int flip = (flags & 1u) != 0u;
+    const int in_linear = (flags & 2u) != 0u;
+    const int dont_swizzle = (flags & 0x20u) != 0u;
+    const uint32_t scaling = (flags >> 24) & 3u;
+    const int in_bpp = p_bpp(in_fmt), out_bpp = p_bpp(out_fmt);
+    uint32_t hs, vs, ow, oh, y, x;
+
+    if (in_bpp == 0 || out_bpp == 0 || scaling > 2u) return;
     hs = scaling != 0u ? 1u : 0u;
     vs = scaling == 2u ? 1u : 0u;
     ow = out_w >> hs;
@@ -5289,28 +5318,28 @@ static void p_display_transfer_run(ArmCpu *c, uint32_t in_va, uint32_t out_va,
                           (oy & ~7u) * ow * (uint32_t)out_bpp;
                 }
             }
-            if ((uint64_t)src + so + (uint32_t)in_bpp > c->mem_size ||
-                (uint64_t)dst + dof + (uint32_t)out_bpp > c->mem_size)
+            if ((uint64_t)so + (uint32_t)in_bpp > s_avail ||
+                (uint64_t)dof + (uint32_t)out_bpp > d_avail)
                 continue;
 
-            col = p_decode_pixel(in_fmt, m + src + so);
+            col = p_decode_pixel(in_fmt, s + so);
             if (scaling == 1u) {
-                GpuColor p1 = p_decode_pixel(in_fmt, m + src + so + (uint32_t)in_bpp);
+                GpuColor p1 = p_decode_pixel(in_fmt, s + so + (uint32_t)in_bpp);
                 col.r = (uint8_t)((col.r + p1.r) / 2u);
                 col.g = (uint8_t)((col.g + p1.g) / 2u);
                 col.b = (uint8_t)((col.b + p1.b) / 2u);
                 col.a = (uint8_t)((col.a + p1.a) / 2u);
             } else if (scaling == 2u) {
                 const uint32_t b = (uint32_t)in_bpp;
-                GpuColor p1 = p_decode_pixel(in_fmt, m + src + so + b);
-                GpuColor p2 = p_decode_pixel(in_fmt, m + src + so + 2u * b);
-                GpuColor p3 = p_decode_pixel(in_fmt, m + src + so + 3u * b);
+                GpuColor p1 = p_decode_pixel(in_fmt, s + so + b);
+                GpuColor p2 = p_decode_pixel(in_fmt, s + so + 2u * b);
+                GpuColor p3 = p_decode_pixel(in_fmt, s + so + 3u * b);
                 col.r = (uint8_t)((col.r + p1.r + p2.r + p3.r) / 4u);
                 col.g = (uint8_t)((col.g + p1.g + p2.g + p3.g) / 4u);
                 col.b = (uint8_t)((col.b + p1.b + p2.b + p3.b) / 4u);
                 col.a = (uint8_t)((col.a + p1.a + p2.a + p3.a) / 4u);
             }
-            p_encode_pixel(out_fmt, m + dst + dof, col);
+            p_encode_pixel(out_fmt, d + dof, col);
         }
     }
 }
@@ -5544,6 +5573,7 @@ static void p_ext_transfer(ArmCpu *c)
        Quelle und Ziel melden (Arbeitspaket 10): noch nicht zurueckgelesene
        Ergebnisse dort zuerst in den Gast (Azahar: FlushRegion der Quelle,
        Invalidate des Ziels). */
+    int deferred = 0;
     if (g_hw_render) {
         uint32_t gi = gpu_pica_phys_to_guest(in_p) & 0x1FFFFFFFu;
         uint32_t go = gpu_pica_phys_to_guest(out_p) & 0x1FFFFFFFu;
@@ -5561,8 +5591,19 @@ static void p_ext_transfer(ArmCpu *c)
         }
         if (ni > c->mem_size - gi) ni = c->mem_size - gi;
         if (no > c->mem_size - go) no = c->mem_size - go;
-        if (gi < c->mem_size) gpu_pica_guest_access(c->mem + gi, (uint32_t)ni, 0, "transfer_quelle");
-        if (go < c->mem_size) gpu_pica_guest_access(c->mem + go, (uint32_t)no, 2, "transfer_ziel");
+        /* Folgeschritt Arbeitspaket 10: liegt die Quelle als noch nicht
+           zurueckgelesenes GPU-Ergebnis vor, wird der DisplayTransfer selbst
+           veroeffentlicht (GPU-Kopie der Quelle, Zielseiten geschuetzt) und
+           erst beim ersten Zugriff auf das Ziel mit demselben Kern
+           (gpu_pica_display_transfer_buf) gerechnet - bitgleich, ohne auf
+           die GPU zu warten. Sonst wie bisher. */
+        if (!(flags & 8u) && gi < c->mem_size && go < c->mem_size)
+            deferred = hw_display_transfer_defer(c->mem + gi, ni, c->mem + go, no,
+                                                 p_ext_regs[0x303], p_ext_regs[0x302], flags);
+        if (!deferred) {
+            if (gi < c->mem_size) gpu_pica_guest_access(c->mem + gi, (uint32_t)ni, 0, "transfer_quelle");
+            if (go < c->mem_size) gpu_pica_guest_access(c->mem + go, (uint32_t)no, 2, "transfer_ziel");
+        }
     }
     if (flags & 8u) {                   /* is_texture_copy */
         /* Azahar regs_external.h DisplayTransferConfig: flags@0x304,
@@ -5584,9 +5625,10 @@ static void p_ext_transfer(ArmCpu *c)
         /* output_size (0x302) ist Breite|Hoehe<<16 in Pixeln. */
         gpu_pica_invalidate_tex_range(dst, p_display_transfer_extent(
             p_ext_regs[0x303], p_ext_regs[0x302], flags));
-        p_display_transfer_run(c, gpu_pica_phys_to_guest(in_p),
-                               dst,
-                               p_ext_regs[0x303], p_ext_regs[0x302], flags);
+        if (!deferred)
+            p_display_transfer_run(c, gpu_pica_phys_to_guest(in_p),
+                                   dst,
+                                   p_ext_regs[0x303], p_ext_regs[0x302], flags);
         /* M17: denselben Transfer fuer die Anzeige auf der GPU rechnen
            (nur Anzeige; der Gastspeicher ist oben bereits beschrieben). */
         if (g_hw_render)

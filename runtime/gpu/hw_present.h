@@ -14,6 +14,11 @@
  * Software-Pfad). hwp_present zeichnet einen Ausschnitt des Kanvas
  * seitenverhaeltnistreu in das Fenster.
  *
+ * Steht der Inhalt eines Framebuffers noch auf der GPU aus (verzoegerter
+ * DisplayTransfer, hw_display_transfer_defer), dekodiert main.c ihn nicht
+ * (das wuerde das Ruecklesen erzwingen); er kommt dann nur aus der
+ * Anzeigeflaeche.
+ *
  * Reine Anzeige: liest Gastspeicher, schreibt ihn nie. Screenshots
  * (--shot) bleiben das native CPU-Bild; hwp_save_bmp schreibt zusaetzlich
  * den Kanvas in interner Aufloesung (Diagnose --shot-scaled). */
@@ -32,9 +37,13 @@ int hwp_active(void);
 void hwp_shutdown(void);
 
 /* Kanvas fuer diesen Frame aufbauen; rgb = natives CPU-Bild (RGB24,
- * canvas_w x canvas_h), mem = Gastspeicher. */
-void hwp_frame(const unsigned char *mem, size_t mem_size, const HwpScreen scr[2],
-               const uint8_t *rgb);
+ * canvas_w x canvas_h), mem = Gastspeicher. need_gpu (Bit i = Bildschirm i):
+ * Bildschirme, die im CPU-Bild fehlen, weil sie aus einer GPU-Flaeche mit
+ * ausstehenden Gastbytes kommen sollen (hw_display_pending). Gibt es fuer
+ * einen davon keine Flaeche mehr, zeichnet hwp_frame nichts und liefert
+ * dessen Bit (der Aufrufer dekodiert ihn und ruft erneut); sonst 0. */
+int hwp_frame(const unsigned char *mem, size_t mem_size, const HwpScreen scr[2],
+              const uint8_t *rgb, int need_gpu);
 
 /* Ausschnitt (src_*, native Kanvaspixel) in das Rechteck dst_* des
  * Fensters hwnd (Clientgroesse cw x ch) zeichnen, Rest schwarz, optional

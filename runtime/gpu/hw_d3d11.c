@@ -238,6 +238,13 @@ typedef struct {
     uint32_t src_len;           /* (Kachelbereich, fuer Teil-Uploads) */
     ID3D11Texture2D *tex;
     ID3D11ShaderResourceView *srv;
+    /* Folgeschritt Arbeitspaket 10 (tex_overlay): Kachelzeilen, die ein noch
+     * nicht zurueckgelesenes Ziel ueberlappen, stammen aus dessen GPU-Kopie
+     * (HwPub ov_id im Stand ov_ver); hash/src beschreiben dort die (wegen des
+     * Seitenschutzes unveraenderten) alten Gastbytes. force_full: der naechste
+     * Upload dekodiert alles neu (Ergebnis verworfen, Gastbytes ungleich). */
+    unsigned long long ov_id, ov_ver;
+    int force_full;
 } HwTexSlot;
 
 #define HW_TEX_CACHE_N 32
@@ -363,6 +370,10 @@ typedef struct {
     int tw, th;
     uint64_t hash;
     unsigned long long last_use;
+    /* Folgeschritt Arbeitspaket 10: Id des verzoegerten DisplayTransfers
+     * (HwPub), solange er lebt, gilt die Flaeche ohne Hash (die Gastbytes
+     * entstehen erst beim Zugriff); danach bildet pub_post den Hash. */
+    unsigned long long pub;
 } HwDisp;
 #define HW_DISP_N 6
 static HwDisp g_disp[HW_DISP_N];
@@ -386,6 +397,14 @@ static void pub_resolve_all_l(const char *why);
 static int hw_publish_l(void);
 static void pub_release_all(void);
 static int g_pub_used;               /* lebende HwPub-Eintraege */
+static int tex_pub_probe(const HwDrawState *st, const HwTexture *t, unsigned long long *id,
+                         unsigned long long *ver);
+static int tex_overlay(HwTexSlot *s, const HwDrawState *st, const HwTexture *t,
+                       unsigned long long id);
+static ID3D11PixelShader *g_ov_ps;   /* OvPS (tex_overlay) */
+static void pool_release_all(void);
+static void ov_release(void);
+static unsigned long long pub_transfer_at(const unsigned char *dst);
 /* Gastspeicher (Hauptansicht) und Zweitansicht (hw_set_guest_alias). */
 static unsigned char *g_gm_base, *g_gm_alias;
 static size_t g_gm_size;
@@ -2103,6 +2122,8 @@ void hw_shutdown(void) {
     g_tex_cache_bytes = 0;
     g_texbind[0] = g_texbind[1] = g_texbind[2] = -1;
     pub_release_all();
+    pool_release_all();
+    ov_release();
     if (g_tex_dummy) { ID3D11ShaderResourceView_Release(g_tex_dummy); g_tex_dummy = NULL; }
     release_targets();
     tgt_release_all();
@@ -2589,41 +2610,89 @@ static void bind_textures(const HwDrawState *st)
            Textur, bei neuer Texturgeneration oder nach einem
            GX-Schreibzugriff in den Bereich. */
         /* Liegt die Textur (ganz oder teilweise) auf einem noch nicht
-           zurueckgelesenen Ziel, zuerst lesen: Hash und Upload brauchen die
-           Bytes (Render-to-Texture). */
-        if (g_pub_used) pub_access_l(st->guest_mem + t->offset, t->bytes, 0, "textur");
-        idx = texslot_find(t);
-        if (idx < 0) {
-            idx = texslot_alloc(t, i);
-            s = &g_texcache[idx];
-            if (!texslot_upload(s, st, t)) {
-                texslot_release(s);
-                continue;
+           zurueckgelesenen Ziel, brauchen Hash und Upload dessen Bytes
+           (Render-to-Texture). Folgeschritt Arbeitspaket 10: ist es genau
+           ein RGBA8-Farbergebnis und die Textur RGBA8/RGB8, kommen die
+           betroffenen Kachelzeilen statt dessen auf der GPU aus der Kopie
+           des Ergebnisses (tex_overlay, bitgleich zum Dekodieren der
+           zurueckgelesenen Bytes); sonst wie bisher zuerst lesen. */
+        {
+            unsigned long long oid = 0, over = 0;
+            int pr = g_pub_used ? tex_pub_probe(st, t, &oid, &over) : 0;
+            int up = 0;
+            if (pr < 0) {
+                pub_access_l(st->guest_mem + t->offset, t->bytes, 0, "textur");
+                pr = 0;
             }
-            s->valid = 1;
-            s->hash = fnv1a(gv(st->guest_mem + t->offset), t->bytes);
-            s->list_seen = g_list_serial;
-            s->gen_seen = st->tex_generation;
-            s->stale = 0;
-            g_tex_upload_key++;
-        } else {
-            s = &g_texcache[idx];
-            if (s->gen_seen != st->tex_generation || s->stale ||
-                s->list_seen != g_list_serial) {
-                unsigned long long th = tex_diag_on() ? hw_now_us() : 0ull;
-                uint64_t h = fnv1a(gv(st->guest_mem + t->offset), t->bytes);
-                if (th) g_dg_hash_us += hw_now_us() - th;
-                if (s->hash != h) {
+            idx = texslot_find(t);
+            if (idx < 0) {
+                idx = texslot_alloc(t, i);
+                s = &g_texcache[idx];
+                if (!texslot_upload(s, st, t)) {
+                    texslot_release(s);
+                    continue;
+                }
+                s->valid = 1;
+                s->hash = fnv1a(gv(st->guest_mem + t->offset), t->bytes);
+                s->list_seen = g_list_serial;
+                s->gen_seen = st->tex_generation;
+                s->stale = 0;
+                s->ov_id = s->ov_ver = 0;
+                s->force_full = 0;
+                g_tex_upload_key++;
+                up = 1;
+            } else {
+                s = &g_texcache[idx];
+                /* Overlay eines Ergebnisses, das nicht mehr ansteht (pub_post
+                   hat es nicht abgemeldet, z. B. pub_release_all): alles neu. */
+                if (pr == 0 && s->ov_id != 0ull && !pub_live(s->ov_id)) {
+                    s->ov_id = 0;
+                    s->force_full = 1;
+                }
+                if (s->gen_seen != st->tex_generation || s->stale ||
+                    s->list_seen != g_list_serial || s->force_full ||
+                    (pr > 0 && (s->ov_id != oid || s->ov_ver != over))) {
+                    unsigned long long th = tex_diag_on() ? hw_now_us() : 0ull;
+                    uint64_t h = fnv1a(gv(st->guest_mem + t->offset), t->bytes);
+                    if (th) g_dg_hash_us += hw_now_us() - th;
+                    if (s->force_full) {
+                        free(s->src);
+                        s->src = NULL;
+                        s->src_len = 0;
+                        s->force_full = 0;
+                        s->hash = ~h;
+                    }
+                    if (s->hash != h) {
+                        if (!texslot_upload(s, st, t)) {
+                            texslot_release(s);
+                            continue;
+                        }
+                        s->hash = h;
+                        g_tex_upload_hash++;
+                        up = 1;
+                    }
+                    s->list_seen = g_list_serial;
+                    s->gen_seen = st->tex_generation;
+                    s->stale = 0;
+                }
+            }
+            if (pr > 0 && (up || s->ov_id != oid || s->ov_ver != over)) {
+                if (tex_overlay(s, st, t, oid)) {
+                    s->ov_id = oid;
+                    s->ov_ver = over;
+                } else {
+                    /* GPU-Weg nicht moeglich: wie bisher lesen, neu dekodieren. */
+                    pub_access_l(st->guest_mem + t->offset, t->bytes, 0, "textur");
+                    free(s->src);
+                    s->src = NULL;
+                    s->src_len = 0;
+                    s->ov_id = 0;
                     if (!texslot_upload(s, st, t)) {
                         texslot_release(s);
                         continue;
                     }
-                    s->hash = h;
-                    g_tex_upload_hash++;
+                    s->hash = fnv1a(gv(st->guest_mem + t->offset), t->bytes);
                 }
-                s->list_seen = g_list_serial;
-                s->gen_seen = st->tex_generation;
-                s->stale = 0;
             }
         }
         s->last_use = ++g_tex_clock;
@@ -2701,6 +2770,38 @@ static const char *k_hlsl_util =
     "  }\n"
     "  c = q_fb(u1.y, c);\n"
     "  return float4(c) / 255.0;\n"
+    "}\n"
+    /* OvPS (tex_overlay): Kachelzeilen einer RGBA8/RGB8-Textur, deren Bytes
+       teils in einem ausstehenden RGBA8-Ziel liegen. u0 = (Texturbreite,
+       Format, Bytes je Texel, Byteabstand Zeilenanfang - Zielanfang),
+       u1 = (Fensterende, Zielbreite, Zielhoehe, Fensteranfang), Fenster ab
+       Zielanfang (pub_trim). Ziel-Byte rel im Fenster: Pixel rel/4
+       in Morton-Kacheln (Umkehrung von color_to_guest), Kanal rel%4 in der
+       Gastreihenfolge A, B, G, R; Zeile yp liegt in D3D bei h-1-yp. Sonst
+       das Gastbyte aus uraw. Dekodieren wie gpu_pica_decode_texel. */
+    "ByteAddressBuffer uraw : register(t3);\n"
+    "uint ov_byte(int b) {\n"
+    "  int rel = b + asint(u0.w);\n"
+    "  if (rel >= (int)u1.w && rel < (int)u1.x) {\n"
+    "    uint P = (uint)rel >> 2, ch = (uint)rel & 3u, m = P & 63u, tl = P >> 6;\n"
+    "    uint tpr = u1.y >> 3;\n"
+    "    uint x = (tl % tpr) * 8u + ((m & 1u) | ((m >> 1) & 2u) | ((m >> 2) & 4u));\n"
+    "    uint yp = (tl / tpr) * 8u + (((m >> 1) & 1u) | ((m >> 2) & 2u) | ((m >> 3) & 4u));\n"
+    "    uint4 px = (uint4)round(usrc.Load(int3((int)x, (int)u1.z - 1 - (int)yp, 0)) * 255.0);\n"
+    "    return ch == 0u ? px.a : (ch == 1u ? px.b : (ch == 2u ? px.g : px.r));\n"
+    "  }\n"
+    "  return (uraw.Load((uint)b & ~3u) >> (((uint)b & 3u) * 8u)) & 0xFFu;\n"
+    "}\n"
+    "float4 OvPS(float4 p : SV_Position) : SV_Target {\n"
+    "  uint X = (uint)p.x, Y = (uint)p.y;\n"
+    "  uint tl = (Y >> 3) * (u0.x >> 3) + (X >> 3);\n"
+    "  uint mo = (X & 1u) | ((X & 2u) << 1) | ((X & 4u) << 2) |\n"
+    "            ((Y & 1u) << 1) | ((Y & 2u) << 2) | ((Y & 4u) << 3);\n"
+    "  int b = (int)((tl * 64u + mo) * u0.z);\n"
+    "  uint4 c;\n"
+    "  if (u0.y == 0u) c = uint4(ov_byte(b + 3), ov_byte(b + 2), ov_byte(b + 1), ov_byte(b));\n"
+    "  else c = uint4(ov_byte(b + 2), ov_byte(b + 1), ov_byte(b), 255u);\n"
+    "  return float4(c) / 255.0;\n"
     "}\n";
 
 static ID3D11PixelShader *util_ps(const char *entry)
@@ -2746,6 +2847,8 @@ static int util_init(void)
     g_ups_ps = util_ps("UpSPS");
     g_dt_ps = util_ps("DtPS");
     if (!g_up_ps || !g_upd_ps || !g_ups_ps || !g_dt_ps) return 0;
+    /* Optional (ohne: Texturen ueber ausstehenden Zielen werden gelesen). */
+    g_ov_ps = util_ps("OvPS");
     memset(&bd, 0, sizeof(bd));
     bd.ByteWidth = 32;
     bd.Usage = D3D11_USAGE_DYNAMIC;
@@ -2791,6 +2894,7 @@ static void util_release(void)
     if (g_upd_ps) { ID3D11PixelShader_Release(g_upd_ps); g_upd_ps = NULL; }
     if (g_ups_ps) { ID3D11PixelShader_Release(g_ups_ps); g_ups_ps = NULL; }
     if (g_dt_ps) { ID3D11PixelShader_Release(g_dt_ps); g_dt_ps = NULL; }
+    if (g_ov_ps) { ID3D11PixelShader_Release(g_ov_ps); g_ov_ps = NULL; }
     if (g_util_cb) { ID3D11Buffer_Release(g_util_cb); g_util_cb = NULL; }
     if (g_dss_upd) { ID3D11DepthStencilState_Release(g_dss_upd); g_dss_upd = NULL; }
     for (i = 0; i < 8; i++)
@@ -3392,8 +3496,14 @@ void hw_display_transfer(const unsigned char *src, const unsigned char *dst,
         sf->shown = 1;
         goto cpu;
     }
-    if (sf->cvalid) pub_access_l(src, sf->clen, 0, "transfer");
-    if (!sf->cvalid || fnv1a(gv(src), sf->clen) != sf->chash) goto cpu;
+    if (!sf->cvalid) goto cpu;
+    /* Steht das Ergebnis der Oberflaeche noch aus (cpend lebt), sind die
+       Gastbytes geschuetzt und unveraendert, Oberflaeche und Ergebnis gleich:
+       kein Hash (er wuerde die Bytes anfordern). */
+    if (!(sf->cpend != 0ull && pub_live(sf->cpend))) {
+        pub_access_l(src, sf->clen, 0, "transfer");
+        if (fnv1a(gv(src), sf->clen) != sf->chash) goto cpu;
+    }
     len = ow * oh * fb_fmt_bpp(out_fmt);
     for (i = 0; i < HW_DISP_N; i++)
         if (g_disp[i].tex && g_disp[i].dst == dst) { d = &g_disp[i]; break; }
@@ -3425,8 +3535,14 @@ void hw_display_transfer(const unsigned char *src, const unsigned char *dst,
     d->fmt = out_fmt;
     d->ow = ow;
     d->oh = oh;
-    pub_access_l(dst, len, 2, "transfer_ziel");
-    d->hash = fnv1a(gv(dst), len);
+    d->pub = 0;
+    /* Verzoegerter Transfer (hw_display_transfer_defer) in dieses Ziel: die
+       Flaeche gilt, solange er aussteht; den Hash bildet pub_post. */
+    d->pub = pub_transfer_at(dst);
+    if (d->pub == 0ull) {
+        pub_access_l(dst, len, 2, "transfer_ziel");
+        d->hash = fnv1a(gv(dst), len);
+    }
     d->valid = 1;
     d->last_use = ++g_surf_clock;
     g_disp_gpu++;
@@ -3451,13 +3567,36 @@ void *hw_display_lookup(const unsigned char *ptr, uint32_t stride, uint32_t fmt,
         HwDisp *d = &g_disp[i];
         if (!d->valid || d->dst != ptr || d->fmt != (fmt & 7u)) continue;
         if (d->ow != (uint32_t)rows || d->oh < (uint32_t)columns) continue;
-        pub_access_l(ptr, d->len, 0, "anzeige");
-        if (fnv1a(gv(ptr), d->len) != d->hash) return NULL;
+        /* Verzoegerter Transfer noch ausstehend: Gastbytes unveraendert
+           (geschuetzt), die Flaeche gehoert zu ihm. */
+        if (!(d->pub != 0ull && pub_live(d->pub))) {
+            pub_access_l(ptr, d->len, 0, "anzeige");
+            if (fnv1a(gv(ptr), d->len) != d->hash) return NULL;
+        }
         if (tex_w) *tex_w = d->tw;
         if (tex_h) *tex_h = d->th;
         return d->srv;
     }
     return NULL;
+}
+
+int hw_display_pending(const unsigned char *ptr, uint32_t stride, uint32_t fmt,
+                       int columns, int rows)
+{
+    int i, r = 0;
+    uint32_t bpp = fb_fmt_bpp(fmt);
+    if (!g_hw_cs_init || bpp == 0u || ptr == NULL) return 0;
+    if (stride != 0u && stride != (uint32_t)rows * bpp) return 0;
+    hw_lock_enter();
+    for (i = 0; g_ready && i < HW_DISP_N; i++) {
+        HwDisp *d = &g_disp[i];
+        if (!d->valid || d->dst != ptr || d->fmt != (fmt & 7u)) continue;
+        if (d->ow != (uint32_t)rows || d->oh < (uint32_t)columns) continue;
+        r = d->pub != 0ull && pub_live(d->pub);
+        break;
+    }
+    hw_lock_leave();
+    return r;
 }
 
 void hw_display_stats(unsigned long long *gpu, unsigned long long *cpu)
@@ -4146,19 +4285,55 @@ static int hw_triangles_impl(const HwVertex *v, int n) {
  * Zugriff danach sieht das fertige Ergebnis.
  * Bitgleich: es entstehen dieselben Gastbytes wie beim synchronen
  * Rueckschreiben, nur spaeter. */
+/* Folgeschritt (2026-11-30, Branch readback2): die zwei verbliebenen
+ * Wartestellen je Halbbild im 3D-Dialog werden ohne Ruecklesen bedient:
+ *   - GPU-DisplayTransfer (hw_display_transfer_defer): liegt die Quelle eines
+ *     DisplayTransfers ganz in einem ausstehenden RGBA8-Farbergebnis, kopiert
+ *     die GPU dessen Inhalt in eine eigene Staging-Textur, und der Transfer
+ *     wird selbst ein Eintrag (kind 1) ueber den Zielbytes. Beim Lesen
+ *     entstehen die Quellbytes aus der Kopie (color_to_guest) und der Transfer
+ *     laeuft mit demselben Kern wie bisher (gpu_pica_display_transfer_buf):
+ *     bitgleich fuer alle Formate/Flags. Vorbild Azahars
+ *     AccelerateDisplayTransfer/BlitSurfaces (Ziel bleibt auf der GPU), aber
+ *     ohne eigene GPU-Formatumrechnung.
+ *   - Textur ueber einem ausstehenden Ziel (tex_overlay): die betroffenen
+ *     Kachelzeilen einer RGBA8/RGB8-Textur rechnet ein Pixelshader Byte fuer
+ *     Byte aus der GPU-Kopie des Ziels (Umkehrung von color_to_guest) bzw. den
+ *     uebrigen Gastbytes. Azahar liest in diesem Fall (Formate mit
+ *     verschiedener Bytezahl, keine Umdeutung moeglich) zurueck.
+ * Dafuer haelt jedes RGBA8-Farbergebnis (Breite/Hoehe Vielfache von 8) eine
+ * GPU-Kopie (gp, aus einem Pool), die bei jeder Veroeffentlichung mitkopiert
+ * wird (ver zaehlt die Staende). */
+typedef struct {
+    ID3D11Texture2D *tex;
+    ID3D11ShaderResourceView *srv;  /* nur GPU-Kopien */
+    int w, h, staging, used;
+} HwPoolTex;
+#define HW_POOL_N 24
+static HwPoolTex g_pool[HW_POOL_N];
+
 typedef struct {
     int used;
     int part;                       /* 0 Farbe, 1 Tiefe/Stencil */
-    unsigned long long id;
+    int kind;                       /* 0 Ziel, 1 verzoegerter DisplayTransfer */
+    unsigned long long id, ver;
     HwDrawState st;                 /* Formate/Groessen des Ziels */
-    int w, h;
+    int w, h;                       /* kind 1: Groesse der Quelle */
     unsigned char *mem;             /* Gastbytes des Teils (Hauptansicht) */
     uint32_t len;
-    ID3D11Texture2D *stage;         /* AddRef */
+    ID3D11Texture2D *stage;         /* AddRef (kind 1: aus dem Pool, sp) */
+    HwPoolTex *gp, *sp;             /* GPU-Kopie (kind 0 Farbe), Staging (kind 1) */
+    uint32_t dt_in, dt_out, dt_flags, dt_soff;  /* kind 1: Register, Quelloffset */
     uintptr_t plo, phi;             /* geschuetzte Seiten (nur asynchron) */
     uint32_t dlo, dhi;              /* veraenderte Bytes [dlo, dhi) ab mem */
+    /* Bytes [wlo, whi) ab mem gehoeren dem Eintrag (sonst 0..len). trim: ein
+     * MemoryFill hat Anfang oder Ende ueberschrieben; Besitzer sind
+     * abgemeldet (pub_post wie verworfen), gelesen wird nur das Fenster. */
+    uint32_t wlo, whi;
+    int trim;
     unsigned long long t_pub;
 } HwPub;
+static uint64_t g_rb_trim;          /* Diagnose: gestutzte Eintraege */
 #define HW_PUB_N 16
 static HwPub g_pub[HW_PUB_N];
 static unsigned long long g_pub_next = 1;
@@ -4166,7 +4341,7 @@ static PVOID g_pub_veh;
 static uintptr_t g_page = 4096;
 /* Diagnose (HLE_RBTRACE): Veroeffentlichungen, Lesungen je Anlass, Warten. */
 static int g_rbt = -1;
-static unsigned long long g_rb_pub, g_rb_drop, g_rb_t0;
+static unsigned long long g_rb_pub, g_rb_drop, g_rb_t0, g_rb_dt, g_rb_ov;
 typedef struct { char why[64]; unsigned long long n, wait_us, delay_us; } HwRbStat;
 static HwRbStat g_rbs[32];
 typedef BOOL (WINAPI *HwSymInitFn)(HANDLE, PCSTR, BOOL);
@@ -4203,14 +4378,16 @@ static void rbt_report(void)
     if (g_rb_t0 == 0ull) g_rb_t0 = now;
     if (now - g_rb_t0 < 5000000ull) return;
     g_rb_t0 = now;
-    printf("[rbtrace] veroeffentlicht=%llu verworfen=%llu offen=%d\n", g_rb_pub, g_rb_drop,
-           g_pub_used);
+    printf("[rbtrace] veroeffentlicht=%llu verworfen=%llu offen=%d gpu_transfer=%llu "
+           "gpu_textur=%llu gestutzt=%llu\n", g_rb_pub, g_rb_drop, g_pub_used, g_rb_dt, g_rb_ov,
+           (unsigned long long)g_rb_trim);
     for (k = 0; k < 32 && g_rbs[k].n; k++)
         printf("[rbtrace]   gelesen %s n=%llu warten_ms=%llu abstand_us=%llu\n", g_rbs[k].why,
                g_rbs[k].n, g_rbs[k].wait_us / 1000ull, g_rbs[k].delay_us / g_rbs[k].n);
     fflush(stdout);
     memset(g_rbs, 0, sizeof(g_rbs));
-    g_rb_pub = g_rb_drop = 0;
+    g_rb_pub = g_rb_drop = g_rb_dt = g_rb_ov = 0;
+    g_rb_trim = 0;
 }
 
 static int pub_live(unsigned long long id)
@@ -4227,6 +4404,66 @@ static void pub_prot(uintptr_t lo, uintptr_t hi, DWORD prot)
     DWORD old;
     if (hi > lo) VirtualProtect((void *)lo, (SIZE_T)(hi - lo), prot, &old);
 }
+
+/* Pool fuer GPU-Kopien (RGBA8 mit SRV) und Staging-Texturen der verzoegerten
+ * Transfers: dieselben Groessen kehren je Halbbild wieder. NULL = kein Platz
+ * (der Aufrufer nimmt dann den bisherigen Weg). */
+static HwPoolTex *pool_get(int w, int h, int staging)
+{
+    D3D11_TEXTURE2D_DESC td;
+    HwPoolTex *p = NULL;
+    int i;
+    for (i = 0; i < HW_POOL_N; i++)
+        if (g_pool[i].tex && !g_pool[i].used && g_pool[i].w == w && g_pool[i].h == h &&
+            g_pool[i].staging == staging) { g_pool[i].used = 1; return &g_pool[i]; }
+    for (i = 0; i < HW_POOL_N && p == NULL; i++)
+        if (!g_pool[i].tex) p = &g_pool[i];
+    for (i = 0; i < HW_POOL_N && p == NULL; i++)
+        if (!g_pool[i].used) p = &g_pool[i];
+    if (p == NULL) return NULL;
+    if (p->srv) ID3D11ShaderResourceView_Release(p->srv);
+    if (p->tex) ID3D11Texture2D_Release(p->tex);
+    memset(p, 0, sizeof(*p));
+    memset(&td, 0, sizeof(td));
+    td.Width = (UINT)w;
+    td.Height = (UINT)h;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = staging ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
+    td.BindFlags = staging ? 0 : D3D11_BIND_SHADER_RESOURCE;
+    td.CPUAccessFlags = staging ? D3D11_CPU_ACCESS_READ : 0;
+    if (FAILED(ID3D11Device_CreateTexture2D(g_dev, &td, NULL, &p->tex))) { p->tex = NULL; return NULL; }
+    if (!staging && FAILED(ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)p->tex,
+                                                                 NULL, &p->srv))) {
+        ID3D11Texture2D_Release(p->tex);
+        memset(p, 0, sizeof(*p));
+        return NULL;
+    }
+    p->w = w;
+    p->h = h;
+    p->staging = staging;
+    p->used = 1;
+    return p;
+}
+
+static void pool_release_all(void)
+{
+    int i;
+    for (i = 0; i < HW_POOL_N; i++) {
+        if (g_pool[i].srv) ID3D11ShaderResourceView_Release(g_pool[i].srv);
+        if (g_pool[i].tex) ID3D11Texture2D_Release(g_pool[i].tex);
+    }
+    memset(g_pool, 0, sizeof(g_pool));
+}
+
+/* Quellbytes eines verzoegerten Transfers (pub_write, unter hw_lock). */
+static unsigned char *g_dt_buf;
+static size_t g_dt_cap;
+/* Rechenpuffer fuer gestutzte Eintraege (pub_write). */
+static unsigned char *g_trim_buf;
+static uint32_t g_trim_cap;
 
 /* MemoryFill (mode 1): verworfene Eintraege bleiben geschuetzt, bis der Fill
  * geschrieben ist (hw_guest_access_done); bis dahin zaehlen ihre Seiten wie
@@ -4326,16 +4563,49 @@ static int pub_write(HwPub *e, unsigned long long *wait_us)
 {
     D3D11_MAPPED_SUBRESOURCE m;
     HwDrawState st = e->st;
-    unsigned char *dst = e->mem;
+    unsigned char *dst = e->mem, *win = NULL;
     unsigned long long t0 = hw_now_us(), dt;
     if (g_gm_alias != NULL) dst = g_gm_alias + (e->mem - g_gm_base);
+    /* Kein Teil schreibt hinter mem + len (len = min(w*h*bpp, Puffergroesse)). */
+    if (e->part == 0) { if (st.color_size > e->len) st.color_size = e->len; }
+    else if (st.depth_size > e->len) st.depth_size = e->len;
     if (FAILED(ID3D11DeviceContext_Map(g_ctx, (ID3D11Resource *)e->stage, 0,
                                        D3D11_MAP_READ, 0, &m)))
         return 0;
     dt = hw_now_us() - t0;
     g_dg_wait_us += dt;
     if (wait_us) *wait_us = dt;
-    if (e->part == 0) {
+    if (e->trim) {
+        /* Gestutzter Eintrag (pub_access_l, MemoryFill ueber einen Teil):
+           nur [wlo, whi) gehoert ihm noch. Ganz in einen Puffer mit den
+           jetzigen Gastbytes rechnen, dann nur das Fenster uebernehmen. */
+        if (g_trim_cap < e->len) {
+            unsigned char *b = (unsigned char *)realloc(g_trim_buf, e->len);
+            if (b != NULL) { g_trim_buf = b; g_trim_cap = e->len; }
+        }
+        if (g_trim_cap >= e->len) {
+            win = dst;
+            dst = g_trim_buf;
+            memcpy(dst, win, e->len);
+        }
+    }
+    if (e->kind == 1) {
+        /* Verzoegerter DisplayTransfer: Quellbytes wie beim Ruecklesen der
+           Quelle (RGBA8, ganze 8x8-Kacheln: jedes Byte geschrieben), dann
+           der Transfer selbst mit dem Kern des CPU-Transfers. */
+        size_t n = (size_t)e->w * (size_t)e->h * 4u;
+        if (g_dt_buf != NULL && g_dt_cap >= n) {
+            HwDrawState ts;
+            memset(&ts, 0, sizeof(ts));
+            ts.color_format = 0u;
+            ts.color_mem = g_dt_buf;
+            ts.color_size = (uint32_t)n;
+            color_to_guest(&ts, (uint32_t)e->w, (uint32_t)e->h,
+                           (const unsigned char *)m.pData, m.RowPitch);
+            gpu_pica_display_transfer_buf(g_dt_buf + e->dt_soff, n - e->dt_soff, dst, e->len,
+                                          e->dt_in, e->dt_out, e->dt_flags);
+        }
+    } else if (e->part == 0) {
         st.color_mem = dst;
         color_to_guest(&st, (uint32_t)e->w, (uint32_t)e->h, (const unsigned char *)m.pData,
                        m.RowPitch);
@@ -4344,6 +4614,7 @@ static int pub_write(HwPub *e, unsigned long long *wait_us)
         depth_to_guest(&st, (const unsigned char *)m.pData, m.RowPitch, e->w, e->h);
     }
     ID3D11DeviceContext_Unmap(g_ctx, (ID3D11Resource *)e->stage, 0);
+    if (win != NULL && e->whi > e->wlo) memcpy(win + e->wlo, dst + e->wlo, e->whi - e->wlo);
     return 1;
 }
 
@@ -4355,6 +4626,30 @@ static int pub_write(HwPub *e, unsigned long long *wait_us)
 static void pub_post(HwPub *e, int resolved)
 {
     int i, p = e->part;
+    if (e->kind == 1) {
+        /* Anzeigeflaeche des verzoegerten Transfers: ab jetzt per Hash der
+           Gastbytes pruefen bzw. (verworfen) ungueltig. */
+        for (i = 0; i < HW_DISP_N; i++) {
+            HwDisp *d = &g_disp[i];
+            if (d->pub != e->id) continue;
+            d->pub = 0;
+            if (resolved && d->valid) d->hash = fnv1a(gv(d->dst), d->len);
+            else d->valid = 0;
+        }
+        return;
+    }
+    if (p == 0) {
+        /* Texturen mit Kachelzeilen aus der GPU-Kopie (tex_overlay): nach dem
+           Lesen stehen dieselben Bytes im Gast (Inhalt stimmt; Hash/Teil-
+           Upload sehen die Aenderung); verworfen (MemoryFill) koennten
+           Zeilen mit unveraenderten Altbytes stehen bleiben -> alles neu. */
+        for (i = 0; i < HW_TEX_CACHE_N; i++) {
+            HwTexSlot *s = &g_texcache[i];
+            if (!s->valid || s->ov_id != e->id) continue;
+            s->ov_id = 0;
+            if (!resolved) { s->force_full = 1; s->stale = 1; }
+        }
+    }
     if (g_pend_id[p] == e->id) {
         g_pend_id[p] = 0;
         if (!resolved) {
@@ -4400,7 +4695,9 @@ static void pub_post(HwPub *e, int resolved)
 
 static void pub_free(HwPub *e)
 {
-    if (e->stage) ID3D11Texture2D_Release(e->stage);
+    if (e->sp) e->sp->used = 0;
+    else if (e->stage) ID3D11Texture2D_Release(e->stage);
+    if (e->gp) e->gp->used = 0;
     memset(e, 0, sizeof(*e));
     g_pub_used--;
 }
@@ -4431,6 +4728,54 @@ static void pub_drop(HwPub *e)
     pub_free(e);
 }
 
+/* Seiten [a, b) nach Stutzen freigeben (waehrend eines MemoryFill erst nach
+ * dem Fill, wie pub_drop). Seiten anderer Eintraege bleiben geschuetzt. */
+static void pub_release_pages(uintptr_t a, uintptr_t b, const HwPub *e)
+{
+    if (b <= a) return;
+    if (g_defer_on && g_defer_n < HW_DEFER_N) {
+        g_defer_lo[g_defer_n] = a;
+        g_defer_hi[g_defer_n] = b;
+        g_defer_n++;
+        return;
+    }
+    pub_unprotect_range(a, b, e);
+}
+
+/* MemoryFill [lo, hi) ueber Anfang oder Ende des Fensters von e (Spiel:
+ * Bildschirmziel 240x400 oben, danach 240x320 unten an derselben Adresse
+ * geloescht): statt zurueckzulesen gehoert dem Eintrag nur noch der Rest.
+ * Die Besitzer werden wie beim Verwerfen abgemeldet (GPU-Inhalt != Gast),
+ * beim Lesen schreibt pub_write nur das Fenster. 0 = nicht moeglich (Mitte
+ * oder keine Zweitansicht). */
+static int pub_trim(HwPub *e, uintptr_t lo, uintptr_t hi)
+{
+    uintptr_t base = (uintptr_t)e->mem, wl = base + e->wlo, wh = base + e->whi;
+    uintptr_t plo, phi, olo = e->plo, ohi = e->phi;
+    uint32_t nlo = e->wlo, nhi = e->whi;
+    if (g_gm_alias == NULL || e->phi <= e->plo) return 0;
+    if (lo <= wl && hi > wl && hi < wh) nlo = (uint32_t)(hi - base);
+    else if (lo > wl && lo < wh && hi >= wh) nhi = (uint32_t)(lo - base);
+    else return 0;
+    if (!e->trim) {
+        pub_post(e, 0);
+        e->trim = 1;
+    }
+    e->wlo = nlo;
+    e->whi = nhi;
+    if (e->dlo < nlo) e->dlo = nlo;
+    if (e->dhi > nhi) e->dhi = nhi;
+    if (e->dhi < e->dlo) e->dhi = e->dlo;          /* nichts mehr veraendert */
+    plo = (base + nlo) & ~(g_page - 1);
+    phi = (base + nhi + g_page - 1) & ~(g_page - 1);
+    e->plo = plo;
+    e->phi = phi;
+    pub_release_pages(olo, plo, e);
+    pub_release_pages(phi, ohi, e);
+    g_rb_trim++;
+    return 1;
+}
+
 /* Zugriff auf [p, p+len): mode 0 = lesen (nur Eintraege, deren veraenderte
  * Bytes [dlo, dhi) den Bereich ueberlappen, zurueckschreiben: ausserhalb
  * stehen im Gast schon dieselben Bytes), mode 2 = teilweise schreiben (jeder
@@ -4451,8 +4796,8 @@ static void pub_access_l(const unsigned char *p, uint64_t len, int mode, const c
         HwPub *e = &g_pub[i];
         uintptr_t elo, ehi;
         if (!e->used) continue;
-        elo = (uintptr_t)e->mem;
-        ehi = (uintptr_t)e->mem + e->len;
+        elo = (uintptr_t)e->mem + e->wlo;
+        ehi = (uintptr_t)e->mem + e->whi;
         /* Lesen ausserhalb des Zeilenbands braucht kein Ruecklesen: dort sind
            GPU-Inhalt und Gastbytes gleich, und das spaetere Rueckschreiben
            schreibt dort dieselben Bytes. Ein Schreiber, der dort etwas
@@ -4468,9 +4813,10 @@ static void pub_access_l(const unsigned char *p, uint64_t len, int mode, const c
             ehi = (uintptr_t)e->mem + e->dhi;
         }
         if (!(lo < ehi && elo < hi)) continue;
-        if (mode == 1 && (uintptr_t)p <= (uintptr_t)e->mem &&
-            (uintptr_t)e->mem + e->len <= (uintptr_t)p + (uintptr_t)len)
+        if (mode == 1 && lo <= (uintptr_t)e->mem + e->wlo && (uintptr_t)e->mem + e->whi <= hi)
             pub_drop(e);
+        else if (mode == 1 && pub_trim(e, lo, hi))
+            continue;
         else
             pub_resolve(e, why);
     }
@@ -4563,9 +4909,22 @@ static unsigned long long pub_add(int part, ID3D11Texture2D *stage, ID3D11Textur
     if (len > cap) len = cap;
     ID3D11DeviceContext_CopyResource(g_ctx, (ID3D11Resource *)stage, (ID3D11Resource *)src);
     for (i = 0; i < HW_PUB_N; i++)
-        if (g_pub[i].used && g_pub[i].stage == stage && g_pub[i].mem == mem &&
-            g_pub[i].part == part) { e = &g_pub[i]; break; }
+        if (g_pub[i].used && g_pub[i].kind == 0 && !g_pub[i].trim && g_pub[i].stage == stage &&
+            g_pub[i].mem == mem && g_pub[i].part == part) { e = &g_pub[i]; break; }
     if (e == NULL) {
+        uintptr_t nplo = (uintptr_t)mem & ~(g_page - 1);
+        uintptr_t nphi = ((uintptr_t)mem + (uintptr_t)len + g_page - 1) & ~(g_page - 1);
+        int defer0 = g_defer_n, held = 0;
+        /* Neue Seiten zuerst schuetzen und fuer das Freigeben unten als belegt
+           zaehlen (wie beim MemoryFill): keine Seite wird lesbar, waehrend
+           ihr neuer Inhalt noch aussteht. */
+        if (g_gm_alias != NULL && len != 0u && g_defer_n < HW_DEFER_N) {
+            pub_prot(nplo, nphi, PAGE_NOACCESS);
+            g_defer_lo[g_defer_n] = nplo;
+            g_defer_hi[g_defer_n] = nphi;
+            g_defer_n++;
+            held = 1;
+        }
         /* Aeltere Eintraege fuer dieselben Bytes (anderes D3D-Ziel, z. B.
            nach Verdraengen aus dem Zielcache): ganz ueberdeckte sind
            ueberholt (niemand hat sie gesehen) und fallen weg, angeschnittene
@@ -4573,8 +4932,12 @@ static unsigned long long pub_add(int part, ID3D11Texture2D *stage, ID3D11Textur
            welcher Stand zuletzt im Gast landet. */
         for (i = 0; i < HW_PUB_N; i++) {
             HwPub *o = &g_pub[i];
-            if (!o->used || !(o->mem < mem + len && mem < o->mem + o->len)) continue;
-            if (mem <= o->mem && o->mem + o->len <= mem + len) pub_drop(o);
+            unsigned char *olo, *ohi;
+            if (!o->used) continue;
+            olo = o->mem + o->wlo;
+            ohi = o->mem + o->whi;
+            if (!(olo < mem + len && mem < ohi)) continue;
+            if (mem <= olo && ohi <= mem + len) pub_drop(o);
             else pub_resolve(o, "ueberholt");
         }
         for (i = 0; i < HW_PUB_N; i++)
@@ -4586,6 +4949,7 @@ static unsigned long long pub_add(int part, ID3D11Texture2D *stage, ID3D11Textur
             pub_resolve(old, "tabelle_voll");
             e = old;
         }
+        if (held) g_defer_n = defer0;
         memset(e, 0, sizeof(*e));
         e->used = 1;
         e->part = part;
@@ -4595,6 +4959,8 @@ static unsigned long long pub_add(int part, ID3D11Texture2D *stage, ID3D11Textur
         g_pub_used++;
         e->mem = mem;
         e->len = (uint32_t)len;
+        e->wlo = 0;
+        e->whi = (uint32_t)len;
         if (g_gm_alias != NULL && len != 0u) {
             e->plo = (uintptr_t)mem & ~(g_page - 1);
             e->phi = ((uintptr_t)mem + (uintptr_t)len + g_page - 1) & ~(g_page - 1);
@@ -4605,6 +4971,24 @@ static unsigned long long pub_add(int part, ID3D11Texture2D *stage, ID3D11Textur
     e->w = g_target_w;
     e->h = g_target_h;
     e->t_pub = hw_now_us();
+    e->ver++;
+    /* GPU-Kopie fuer GPU-DisplayTransfer und Texturen aus dem Ziel (siehe
+       oben): nur RGBA8 in ganzen 8x8-Kacheln, dann schreibt color_to_guest
+       jedes Byte des Teils und die Umkehrung ist eindeutig. */
+    if (part == 0 && g_state.color_format == 0u && (g_target_w & 7) == 0 &&
+        (g_target_h & 7) == 0 && len == (uint64_t)g_target_w * (uint64_t)g_target_h * 4u) {
+        if (e->gp != NULL && (e->gp->w != g_target_w || e->gp->h != g_target_h)) {
+            e->gp->used = 0;
+            e->gp = NULL;
+        }
+        if (e->gp == NULL) e->gp = pool_get(g_target_w, g_target_h, 0);
+        if (e->gp != NULL)
+            ID3D11DeviceContext_CopyResource(g_ctx, (ID3D11Resource *)e->gp->tex,
+                                             (ID3D11Resource *)src);
+    } else if (e->gp != NULL) {
+        e->gp->used = 0;
+        e->gp = NULL;
+    }
     {
         /* Veraenderte Zeilen -> Bytes: Zeile y liegt bei y' = h-1-y im
            8-Zeilen-Band (y'/8), Baender liegen hintereinander. */
@@ -4628,6 +5012,279 @@ static unsigned long long pub_add(int part, ID3D11Texture2D *stage, ID3D11Textur
     }
     g_pend_id[part] = e->id;
     return e->id;
+}
+
+/* ---- GPU-DisplayTransfer (Folgeschritt, siehe "Veroeffentlichen") ------ */
+static int dt_defer_l(const unsigned char *src, uint64_t ni, const unsigned char *dst,
+                      uint64_t no, uint32_t in_size, uint32_t out_size, uint32_t flags)
+{
+    const uint32_t in_w = in_size & 0xFFFFu, in_h = (in_size >> 16) & 0xFFFFu;
+    const uint32_t out_w = out_size & 0xFFFFu, out_h = (out_size >> 16) & 0xFFFFu;
+    const uint32_t ib = fb_fmt_bpp((flags >> 8) & 7u), ob = fb_fmt_bpp((flags >> 12) & 7u);
+    const uint32_t scaling = (flags >> 24) & 3u;
+    HwPub *q = NULL, *e = NULL;
+    HwPoolTex *sp;
+    const unsigned char *slo = src, *shi = src + ni, *dlo = dst, *dhi = dst + no;
+    size_t need;
+    int i, n = 0;
+
+    if (!g_ready || g_gm_alias == NULL || g_pub_used == 0) return 0;
+    /* Nur der gekachelte -> lineare Standardfall ohne Flip+Crop; dann liest
+       der Kern nur [src, src + in_w*in_h*ib) und schreibt genau
+       [dst, dst + (out_w>>hs)*(out_h>>vs)*ob) (ganze Kacheln, out <= in). */
+    if ((flags & (8u | 2u | 0x20u)) != 0u || ((flags & 1u) && (flags & 4u)) || scaling > 2u ||
+        ib == 0u || ob == 0u || in_w == 0u || in_h == 0u || out_w == 0u || out_h == 0u ||
+        (in_w & 7u) != 0u || (in_h & 7u) != 0u || out_w > in_w || out_h > in_h)
+        return 0;
+    if (ni != (uint64_t)in_w * in_h * ib || no != (uint64_t)out_w * out_h * ob) return 0;
+    /* Quelle: genau ein lebender Eintrag ueberlappt sie, und er hat dort
+       etwas veraendert (sonst stimmen die Gastbytes schon: alter Weg). */
+    for (i = 0; i < HW_PUB_N; i++) {
+        HwPub *f = &g_pub[i];
+        if (!f->used || !(f->mem + f->wlo < shi && slo < f->mem + f->whi)) continue;
+        n++;
+        q = f;
+    }
+    if (n != 1 || q->kind != 0 || q->part != 0 || q->gp == NULL || q->dhi <= q->dlo ||
+        !(q->mem + q->dlo < shi && slo < q->mem + q->dhi))
+        return 0;
+    /* Ganze Quelle im Fenster (gestutzte Eintraege: ausserhalb stehen andere
+       Bytes als in der GPU-Kopie). */
+    if (slo < q->mem + q->wlo || shi > q->mem + q->whi) return 0;
+    if (dlo < q->mem + q->len && q->mem < dhi) return 0;          /* Ziel != Quelle */
+    need = (size_t)q->w * (size_t)q->h * 4u;
+    if (g_dt_cap < need) {
+        unsigned char *b = (unsigned char *)realloc(g_dt_buf, need);
+        if (b == NULL) return 0;
+        g_dt_buf = b;
+        g_dt_cap = need;
+    }
+    /* Ziel: fruehere Ergebnisse dort. Ein gleicher verzoegerter Transfer
+       (gleiches Ziel, gleiche Register) wird vollstaendig ueberschrieben und
+       faellt weg (erst nach dem Schutz des neuen, siehe unten); alles andere
+       zuerst in den Gast (wie "transfer_ziel"). */
+    for (i = 0; i < HW_PUB_N; i++) {
+        HwPub *f = &g_pub[i];
+        if (!f->used || f == q || !(f->mem + f->wlo < dhi && dlo < f->mem + f->whi)) continue;
+        if (f->kind == 1 && !f->trim && f->mem == dst && f->len == no && f->dt_in == in_size &&
+            f->dt_out == out_size && f->dt_flags == flags)
+            continue;
+        pub_resolve(f, "transfer_ziel");
+    }
+    for (i = 0; i < HW_PUB_N; i++)
+        if (!g_pub[i].used) { e = &g_pub[i]; break; }
+    if (e == NULL) return 0;
+    sp = pool_get(q->w, q->h, 1);
+    if (sp == NULL) return 0;
+    pend_flush();
+    ID3D11DeviceContext_CopyResource(g_ctx, (ID3D11Resource *)sp->tex,
+                                     (ID3D11Resource *)q->gp->tex);
+    memset(e, 0, sizeof(*e));
+    e->used = 1;
+    e->kind = 1;
+    e->part = 0;
+    e->id = g_pub_next++;
+    e->ver = 1;
+    e->w = q->w;
+    e->h = q->h;
+    e->mem = (unsigned char *)dst;
+    e->len = (uint32_t)no;
+    e->wlo = 0;
+    e->whi = (uint32_t)no;
+    e->stage = sp->tex;
+    e->sp = sp;
+    e->dt_in = in_size;
+    e->dt_out = out_size;
+    e->dt_flags = flags;
+    e->dt_soff = (uint32_t)(src - q->mem);
+    e->dlo = 0;
+    e->dhi = (uint32_t)no;
+    e->t_pub = hw_now_us();
+    g_pub_used++;
+    e->plo = (uintptr_t)dst & ~(g_page - 1);
+    e->phi = ((uintptr_t)dst + (uintptr_t)no + g_page - 1) & ~(g_page - 1);
+    pub_prot(e->plo, e->phi, PAGE_NOACCESS);
+    /* Jetzt den ueberholten gleichen Transfer verwerfen: seine Seiten sind
+       vom neuen Eintrag gedeckt und bleiben geschuetzt (pub_page_covered). */
+    for (i = 0; i < HW_PUB_N; i++) {
+        HwPub *f = &g_pub[i];
+        if (f->used && f != e && f->kind == 1 && !f->trim && f->mem == dst && f->len == no)
+            pub_drop(f);
+    }
+    ID3D11DeviceContext_Flush(g_ctx);
+    if (rbt_on()) { g_rb_pub++; g_rb_dt++; rbt_report(); }
+    return 1;
+}
+
+/* Id des lebenden verzoegerten Transfers mit Ziel dst (0 = keiner). */
+static unsigned long long pub_transfer_at(const unsigned char *dst)
+{
+    int i;
+    for (i = 0; i < HW_PUB_N && g_pub_used; i++)
+        if (g_pub[i].used && g_pub[i].kind == 1 && !g_pub[i].trim && g_pub[i].mem == dst)
+            return g_pub[i].id;
+    return 0ull;
+}
+
+int hw_display_transfer_defer(const unsigned char *src, uint64_t ni, const unsigned char *dst,
+                              uint64_t no, uint32_t in_size, uint32_t out_size, uint32_t flags)
+{
+    int r;
+    if (!g_hw_cs_init) return 0;
+    hw_lock_enter();
+    r = dt_defer_l(src, ni, dst, no, in_size, out_size, flags);
+    hw_lock_leave();
+    return r;
+}
+
+/* ---- Texturen aus ausstehenden Zielen (Folgeschritt) -------------------- */
+/* Welche ausstehenden Ergebnisse betrifft die Textur t? 0 = keins mit
+ * veraenderten Bytes im Bereich (Gastbytes stimmen), 1 = genau eins, das
+ * tex_overlay bedienen kann (*id/*ver), -1 = zuerst zuruecklesen. */
+static int tex_pub_probe(const HwDrawState *st, const HwTexture *t, unsigned long long *id,
+                         unsigned long long *ver)
+{
+    const unsigned char *lo = st->guest_mem + t->offset, *hi = lo + t->bytes;
+    HwPub *q = NULL;
+    int i, nc = 0, nx = 0;
+    int fmt_ok = g_ov_ps != NULL && t->format <= 1u && t->width != 0u && t->height != 0u &&
+                 (t->width & 7u) == 0u && (t->height & 7u) == 0u && t->width <= 4096u;
+    for (i = 0; i < HW_PUB_N; i++) {
+        HwPub *f = &g_pub[i];
+        if (!f->used || f->dhi <= f->dlo) continue;
+        if (!(f->mem + f->dlo < hi && lo < f->mem + f->dhi)) continue;
+        if (fmt_ok && f->kind == 0 && f->part == 0 && f->gp != NULL) { nc++; q = f; }
+        else nx++;
+    }
+    if (nc == 0 && nx == 0) return 0;
+    if (nc != 1) return -1;
+    /* Weitere Ergebnisse im Bereich, die die GPU nicht liefern kann (z. B. ein
+       verzoegerter Transfer hinter dem Figurenziel, das das Spiel als
+       512x1024-Textur sampelt): nur diese zuerst in den Gast. */
+    for (i = 0; nx != 0 && i < HW_PUB_N; i++) {
+        HwPub *f = &g_pub[i];
+        if (!f->used || f == q || f->dhi <= f->dlo) continue;
+        if (f->mem + f->dlo < hi && lo < f->mem + f->dhi) pub_resolve(f, "textur");
+    }
+    *id = q->id;
+    *ver = q->ver;
+    return 1;
+}
+
+static ID3D11Buffer *g_ov_raw;
+static ID3D11ShaderResourceView *g_ov_raw_srv;
+static uint32_t g_ov_raw_cap;
+static ID3D11Texture2D *g_ov_tmp;
+static ID3D11RenderTargetView *g_ov_tmp_rtv;
+static int g_ov_tmp_w, g_ov_tmp_h;
+
+static void ov_release(void)
+{
+    if (g_ov_raw_srv) { ID3D11ShaderResourceView_Release(g_ov_raw_srv); g_ov_raw_srv = NULL; }
+    if (g_ov_raw) { ID3D11Buffer_Release(g_ov_raw); g_ov_raw = NULL; }
+    if (g_ov_tmp_rtv) { ID3D11RenderTargetView_Release(g_ov_tmp_rtv); g_ov_tmp_rtv = NULL; }
+    if (g_ov_tmp) { ID3D11Texture2D_Release(g_ov_tmp); g_ov_tmp = NULL; }
+    g_ov_raw_cap = 0;
+    g_ov_tmp_w = g_ov_tmp_h = 0;
+}
+
+/* Kachelzeilen der Textur t, die das Ergebnis id ueberlappen, auf der GPU
+ * neu rechnen (OvPS): je Texelbyte aus der GPU-Kopie des Ziels bzw. aus den
+ * Gastbytes (uraw), dekodiert wie hw_tex_decode_rows. Vorher hat
+ * texslot_upload das ganze Bild aus den (alten) Gastbytes geladen. */
+static int tex_overlay(HwTexSlot *s, const HwDrawState *st, const HwTexture *t,
+                       unsigned long long id)
+{
+    HwPub *q = NULL;
+    const unsigned char *tex = st->guest_mem + t->offset, *a, *b;
+    uint32_t bpp = t->format == 0u ? 4u : 3u;
+    uint32_t th = t->height / 8u, strip = (t->width / 8u) * 64u * bpp, r0, r1, rows, nbytes;
+    uint32_t u[8];
+    D3D11_BOX box;
+    int i;
+    for (i = 0; i < HW_PUB_N; i++)
+        if (g_pub[i].used && g_pub[i].id == id) { q = &g_pub[i]; break; }
+    if (q == NULL || q->gp == NULL || g_ov_ps == NULL || s->tex == NULL) return 0;
+    a = q->mem + q->wlo > tex ? q->mem + q->wlo : tex;
+    b = q->mem + q->whi < tex + (size_t)th * strip ? q->mem + q->whi : tex + (size_t)th * strip;
+    if (b <= a) return 1;                         /* nichts im Bild */
+    r0 = (uint32_t)((size_t)(a - tex) / strip);
+    r1 = (uint32_t)(((size_t)(b - tex) + strip - 1u) / strip);
+    if (r1 > th) r1 = th;
+    rows = r1 - r0;
+    nbytes = rows * strip;
+    if (g_ov_raw_cap < ((nbytes + 3u) & ~3u)) {
+        D3D11_BUFFER_DESC bd;
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv;
+        uint32_t cap = ((nbytes + 3u) & ~3u) + 65536u;
+        if (g_ov_raw_srv) { ID3D11ShaderResourceView_Release(g_ov_raw_srv); g_ov_raw_srv = NULL; }
+        if (g_ov_raw) { ID3D11Buffer_Release(g_ov_raw); g_ov_raw = NULL; }
+        g_ov_raw_cap = 0;
+        memset(&bd, 0, sizeof(bd));
+        bd.ByteWidth = cap;
+        bd.Usage = D3D11_USAGE_DEFAULT;
+        bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+        if (FAILED(ID3D11Device_CreateBuffer(g_dev, &bd, NULL, &g_ov_raw))) { g_ov_raw = NULL; return 0; }
+        memset(&sv, 0, sizeof(sv));
+        sv.Format = DXGI_FORMAT_R32_TYPELESS;
+        sv.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+        sv.BufferEx.FirstElement = 0;
+        sv.BufferEx.NumElements = cap / 4u;
+        sv.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+        if (FAILED(ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)g_ov_raw, &sv,
+                                                         &g_ov_raw_srv))) {
+            g_ov_raw_srv = NULL;
+            return 0;
+        }
+        g_ov_raw_cap = cap;
+    }
+    if (g_ov_tmp_w < (int)t->width || g_ov_tmp_h < (int)(rows * 8u)) {
+        int w = g_ov_tmp_w > (int)t->width ? g_ov_tmp_w : (int)t->width;
+        int h = g_ov_tmp_h > (int)(rows * 8u) ? g_ov_tmp_h : (int)(rows * 8u);
+        if (g_ov_tmp_rtv) { ID3D11RenderTargetView_Release(g_ov_tmp_rtv); g_ov_tmp_rtv = NULL; }
+        if (g_ov_tmp) { ID3D11Texture2D_Release(g_ov_tmp); g_ov_tmp = NULL; }
+        g_ov_tmp_w = g_ov_tmp_h = 0;
+        if (!tex_rt_srv(w, h, &g_ov_tmp, &g_ov_tmp_rtv, NULL)) return 0;
+        g_ov_tmp_w = w;
+        g_ov_tmp_h = h;
+    }
+    /* Gastbytes der Zeilen (im Ergebnisbereich alt, dort liest der Shader
+       aus der Kopie); Laenge auf ganze Woerter: Rest bleibt unbenutzt. */
+    box.left = 0; box.right = nbytes & ~3u; box.top = 0; box.bottom = 1; box.front = 0; box.back = 1;
+    if (box.right != 0u)
+        ID3D11DeviceContext_UpdateSubresource(g_ctx, (ID3D11Resource *)g_ov_raw, 0, &box,
+                                              gv(tex + (size_t)r0 * strip), 0, 0);
+    if ((nbytes & 3u) != 0u) {
+        unsigned char tail[4] = {0, 0, 0, 0};
+        memcpy(tail, gv(tex + (size_t)r0 * strip + (nbytes & ~3u)), nbytes & 3u);
+        box.left = nbytes & ~3u; box.right = box.left + 4u;
+        ID3D11DeviceContext_UpdateSubresource(g_ctx, (ID3D11Resource *)g_ov_raw, 0, &box,
+                                              tail, 0, 0);
+    }
+    u[0] = t->width;
+    u[1] = t->format;
+    u[2] = bpp;
+    u[3] = (uint32_t)(int32_t)((tex + (size_t)r0 * strip) - q->mem);
+    u[4] = q->whi;                       /* Fenster [wlo, whi) ab mem */
+    u[5] = (uint32_t)q->w;
+    u[6] = (uint32_t)q->h;
+    u[7] = q->wlo;
+    ID3D11DeviceContext_OMSetRenderTargets(g_ctx, 1, &g_ov_tmp_rtv, NULL);
+    ID3D11DeviceContext_PSSetShaderResources(g_ctx, 0, 1, &q->gp->srv);
+    ID3D11DeviceContext_PSSetShaderResources(g_ctx, 3, 1, &g_ov_raw_srv);
+    util_pass((int)t->width, (int)(rows * 8u), g_ov_ps, u);
+    {
+        ID3D11ShaderResourceView *null1 = NULL;
+        ID3D11DeviceContext_PSSetShaderResources(g_ctx, 3, 1, &null1);
+    }
+    util_unbind();
+    box.left = 0; box.right = t->width; box.top = 0; box.bottom = rows * 8u;
+    box.front = 0; box.back = 1;
+    ID3D11DeviceContext_CopySubresourceRegion(g_ctx, (ID3D11Resource *)s->tex, 0, 0, r0 * 8u, 0,
+                                              (ID3D11Resource *)g_ov_tmp, 0, &box);
+    if (rbt_on()) g_rb_ov++;
+    return 1;
 }
 
 /* Ergebnisse des aktuellen Ziels gastsichtbar machen (siehe oben). Ohne

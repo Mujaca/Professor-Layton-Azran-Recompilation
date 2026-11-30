@@ -1790,6 +1790,171 @@ static void test_async(void)
     hw_set_guest_alias(NULL, NULL, 0);
 }
 
+/* Folgeschritt Arbeitspaket 10: GPU-DisplayTransfer und Texturen aus
+ * ausstehenden Zielen. Jede Folge laeuft zweimal: synchron (ohne
+ * Zweitansicht: jedes Ergebnis sofort im Gast, wie master) und asynchron;
+ * alle Gastbytes muessen gleich sein, und asynchron darf die Quelle nicht
+ * gelesen werden (Seiten bleiben geschuetzt). */
+#define AG_OUT  0x00070000u              /* Transferziel (eigene Seite) */
+#define AG_FB2  0x00080000u              /* zweites Ziel (sampelt AG_TEX) */
+#define AG_TEX  (FB - 512u)              /* RGB8 16x16 = 768 B, letzte 256 B im FB */
+
+static int ag_noaccess(const unsigned char *p)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    return VirtualQuery(p, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.Protect == PAGE_NOACCESS;
+}
+
+/* Quad ueber das ganze 16x16-Ziel AG_FB2, Textur 0 = AG_TEX (RGB8) ersetzt. */
+static void ag_draw_tex(ArmCpu *c)
+{
+    static const HwVertex quad[6] = {
+        {{-1.0f, -1.0f, 0.0f, 1.0f}, {1, 1, 1, 1}, {{0.0f, 0.0f}, {0, 0}, {0, 0}}},
+        {{ 1.0f, -1.0f, 0.0f, 1.0f}, {1, 1, 1, 1}, {{1.0f, 0.0f}, {0, 0}, {0, 0}}},
+        {{ 1.0f,  1.0f, 0.0f, 1.0f}, {1, 1, 1, 1}, {{1.0f, 1.0f}, {0, 0}, {0, 0}}},
+        {{-1.0f, -1.0f, 0.0f, 1.0f}, {1, 1, 1, 1}, {{0.0f, 0.0f}, {0, 0}, {0, 0}}},
+        {{ 1.0f,  1.0f, 0.0f, 1.0f}, {1, 1, 1, 1}, {{1.0f, 1.0f}, {0, 0}, {0, 0}}},
+        {{-1.0f,  1.0f, 0.0f, 1.0f}, {1, 1, 1, 1}, {{0.0f, 1.0f}, {0, 0}, {0, 0}}},
+    };
+    HwDrawState st;
+    hw_list_begin();
+    hw_test_state(&st, c, AG_FB2, 0u);
+    st.tex[0].enabled = 1;
+    st.tex[0].offset = AG_TEX;
+    st.tex[0].bytes = 16u * 16u * 3u;
+    st.tex[0].format = 1u;                   /* RGB8 */
+    st.tex[0].width = 16u;
+    st.tex[0].height = 16u;
+    st.tev_src[0] = 0x00030003u;             /* Replace(Texture0) */
+    hw_begin_draw(&st);
+    hw_triangles(quad, 6);
+    hw_publish();
+}
+
+/* Eine Folge; async: mit Zweitansicht. out: FB, AG_OUT, AG_FB2 nach jedem
+ * Schritt (je 3 KB), prot: Quelle bzw. FB noch geschuetzt (nur async). */
+static void ag_run(ArmCpu *c, unsigned char *a, unsigned char *b, int async, uint32_t flags,
+                   unsigned char *out, int *prot)
+{
+    static const uint32_t fl_out = 16u * 16u * 4u + 64u;
+    uint32_t w[8], fw[8];
+    int k;
+    hw_set_guest_alias(async ? a : NULL, async ? b : NULL, async ? 0x400000u : 0u);
+    for (k = 0; k < 768; k++) a[AG_TEX + k] = (unsigned char)(k * 37u + 11u);
+    for (k = 0; k < 6; k++) prot[k] = 0;
+    gpu_pica_reset();
+    gpu_pica_set_render_hw(1);
+    /* 1: Szene B ins FB, DisplayTransfer FB -> AG_OUT (flags). */
+    memset(a + FB, 0, 1024);
+    memset(a + DEPTH, 0xFF, 16 * 16 * 4);
+    memset(a + AG_OUT, 0xCD, fl_out);
+    memset(a + AG_FB2, 0, 1024);
+    gpu_run_pica_list(c, LIST, scene_b(c));
+    memset(w, 0, sizeof(w));
+    w[1] = FB; w[2] = AG_OUT;
+    w[3] = (16u << 16) | 16u; w[4] = (16u << 16) | 16u; w[5] = flags;
+    gpu_gsp_display_transfer_cmd(c, w);
+    prot[0] = ag_noaccess(a + AG_OUT);
+    prot[1] = ag_noaccess(a + FB);
+    memcpy(out, a + AG_OUT, fl_out);              /* async: Zugriffsverletzung */
+    prot[2] = ag_noaccess(a + FB);                /* Quelle weiter ungelesen */
+    /* 2: Textur, deren letzte Kachelzeile im (ausstehenden) FB liegt. */
+    ag_draw_tex(c);
+    prot[3] = ag_noaccess(a + FB);
+    memcpy(out + 1024 + 64, a + AG_FB2, 1024);
+    /* 3: FB geloescht (MemoryFill 0, verwirft das Ergebnis) und neu
+       gezeichnet wie im Spiel je Halbbild, zwei Listen hintereinander (zweiter
+       Stand desselben Eintrags), Textur erneut. */
+    memset(fw, 0, sizeof(fw));
+    fw[1] = FB; fw[2] = 0u; fw[3] = FB + 1024u; fw[7] = 0x201u;
+    gpu_gsp_memory_fill_cmd(c, fw);
+    gpu_run_pica_list(c, LIST, scene_b(c));
+    gpu_run_pica_list(c, LIST, scene_a(c));
+    ag_draw_tex(c);
+    prot[4] = ag_noaccess(a + FB);
+    memcpy(out + 2048 + 64, a + AG_FB2, 1024);
+    /* 4: MemoryFill 0 ueber das FB verwirft das Ergebnis; die Textur muss
+       danach die Fill-Bytes zeigen. Die alten Gastbytes unter dem Ergebnis
+       sind ebenfalls 0 (Schritt 3): Hash und Teil-Upload sehen keine
+       Aenderung, nur das Abmelden in pub_post erzwingt das Neudekodieren. */
+    gpu_gsp_memory_fill_cmd(c, fw);
+    ag_draw_tex(c);
+    memcpy(out + 3072 + 64, a + AG_FB2, 1024);
+    memcpy(out + 4096 + 64, a + FB, 1024);
+    /* 5/6: MemoryFill ueber Anfang bzw. Ende eines ausstehenden Ergebnisses
+       (pub_trim): danach Fill-Bytes vorn bzw. hinten, Rest das Ergebnis. */
+    gpu_run_pica_list(c, LIST, scene_b(c));
+    fw[1] = FB; fw[2] = 0x55667788u; fw[3] = FB + 512u;
+    gpu_gsp_memory_fill_cmd(c, fw);
+    prot[5] = ag_noaccess(a + FB + 1023);
+    memcpy(out + 5120 + 64, a + FB, 1024);
+    gpu_run_pica_list(c, LIST, scene_b(c));
+    fw[1] = FB + 256u; fw[2] = 0x99AABBCCu; fw[3] = FB + 1024u;
+    gpu_gsp_memory_fill_cmd(c, fw);
+    memcpy(out + 6144 + 64, a + FB, 1024);
+    hw_guest_access(a, 0x400000u, 2, "test");     /* alles zurueck vor dem Umschalten */
+    hw_set_guest_alias(NULL, NULL, 0);
+}
+
+static void test_async_gpu(void)
+{
+    enum { SZ = 0x400000, N = 7 * 1024 + 64 };
+    static const struct { uint32_t flags; const char *name; } fv[] = {
+        { 0x00001000u, "RGBA8 -> RGB8" },
+        { 0x00000000u, "RGBA8 -> RGBA8" },
+        { 0x00001001u, "RGB8 + Flip" },
+        { 0x01002000u, "RGB565, 2x1-Mittelung" },
+        { 0x02004001u, "RGBA4, 2x2-Mittelung + Flip" },
+        { 0x00003000u, "RGB5A1" },
+    };
+    static unsigned char ref[N], got[N];
+    HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_COMMIT,
+                                    0, SZ, NULL);
+    unsigned char *a = NULL, *b = NULL;
+    ArmCpu c2;
+    int prot[6], dummy[6], i;
+    char msg[200];
+    if (sec != NULL) {
+        a = (unsigned char *)MapViewOfFile(sec, FILE_MAP_ALL_ACCESS, 0, 0, SZ);
+        b = (unsigned char *)MapViewOfFile(sec, FILE_MAP_ALL_ACCESS, 0, 0, SZ);
+    }
+    check(a != NULL && b != NULL, "GPU-Transfer: Gastspeicher mit Zweitansicht");
+    if (a == NULL || b == NULL) return;
+    memset(&c2, 0, sizeof(c2));
+    arm_cpu_init(&c2, a, SZ);
+    for (i = 0; i < (int)(sizeof(fv) / sizeof(fv[0])); i++) {
+        int t, tex_ok;
+        memset(ref, 0, sizeof(ref));
+        memset(got, 0, sizeof(got));
+        ag_run(&c2, a, b, 0, fv[i].flags, ref, dummy);
+        ag_run(&c2, a, b, 1, fv[i].flags, got, prot);
+        snprintf(msg, sizeof(msg), "GPU-Transfer %s: Ziel geschuetzt, Quelle ungelesen, "
+                 "erster Zugriff bitgleich", fv[i].name);
+        check(prot[0] && prot[1] && prot[2] && any_nonzero(ref, 1024) &&
+              memcmp(ref, got, 1024 + 64) == 0, msg);
+        tex_ok = 1;
+        for (t = 1; t <= 4; t++)
+            if (memcmp(ref + t * 1024 + 64, got + t * 1024 + 64, 1024) != 0) tex_ok = 0;
+        if (i == 0) {
+            check(prot[3] && prot[4], "Textur ueber ausstehendem Ziel: Ziel bleibt ungelesen");
+            check(tex_ok && any_nonzero(ref + 1024 + 64, 1024) &&
+                      memcmp(ref + 1024 + 64, ref + 2048 + 64, 1024) != 0 &&
+                      memcmp(ref + 2048 + 64, ref + 3072 + 64, 1024) != 0,
+                  "Textur ueber ausstehendem Ziel: bitgleich (Staende, MemoryFill dazwischen)");
+        } else if (!tex_ok) {
+            check(0, "Textur ueber ausstehendem Ziel: bitgleich");
+        }
+        if (i == 0)
+            check(prot[5] && memcmp(ref + 5120 + 64, got + 5120 + 64, 2048) == 0 &&
+                      memcmp(ref + 5120 + 64, ref + 4096 + 64, 1024) != 0,
+                  "MemoryFill ueber Anfang/Ende eines ausstehenden Ziels: Rest bleibt "
+                  "ausstehend, bitgleich");
+    }
+    UnmapViewOfFile(a);
+    UnmapViewOfFile(b);
+    CloseHandle(sec);
+}
+
 static int tf_render(ArmCpu *c, int scale, int filt, unsigned char *guest,
                      unsigned char *hd, int hd_cap, int *w, int *h)
 {
@@ -2569,6 +2734,7 @@ int main(int argc, char **argv) {
 
     test_texture_filter(&c);
     test_async();
+    test_async_gpu();
 
     {
         unsigned long long nd = 0, nf = 0;

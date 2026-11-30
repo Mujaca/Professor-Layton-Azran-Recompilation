@@ -104,9 +104,25 @@ static DWORD WINAPI game_thread(LPVOID unused) {
  * die Puffer, die das Spiel per SetBufferSwap/Framebuffer-Info gemeldet hat.
  * 3DS-Framebuffer sind spaltenweise: Pixel (x,y) bei
  * address + x*stride + (239-y)*bpp (siehe framebuffer.h). */
-static void compose_frame(void) {
+/* Bildschirme, die das letzte compose_frame nicht dekodiert hat (Bit 0 oben,
+ * Bit 1 unten): ihr Framebuffer kommt aus einem noch ausstehenden
+ * GPU-DisplayTransfer (hw_display_pending) und wird nur aus der
+ * GPU-Anzeigeflaeche gezeigt. Dekodieren hiesse: den Transfer jetzt
+ * rechnen (Ruecklesen). */
+static int g_rgb_skip = 0;
+
+static uint64_t screen_bytes(const FbScreen *s, int columns, int rows) {
+    uint64_t bpp = (uint64_t)fb_bytes_per_pixel(s->format);
+    uint64_t stride = s->stride != 0u ? (uint64_t)s->stride : (uint64_t)rows * bpp;
+    return stride * (uint64_t)(columns - 1) + (uint64_t)rows * bpp;
+}
+
+/* full = 1: beide Bildschirme dekodieren (Screenshots: exakt das Bild des
+ * Gastspeichers); 0: mit HW-Anzeige ausstehende GPU-Bildschirme auslassen. */
+static void compose_frame(int full) {
     HleGspFrame top, bottom;
     FbScreen ft, fb;
+    int skip = 0;
     hle_gsp_frame(0, &top);
     hle_gsp_frame(1, &bottom);
     g_top = top;
@@ -119,7 +135,40 @@ static void compose_frame(void) {
     fb.address = bottom.address;
     fb.stride = bottom.stride;
     fb.format = bottom.format;
-    fb_compose(g_rgb, FB_W, FB_H, g_mem, MEM_SIZE, &ft, &fb);
+    const unsigned char *view[2] = { g_mem, g_mem };
+    if (gpu_pica_render_hw()) {
+        const FbScreen *s2[2] = { &ft, &fb };
+        const int cols[2] = { FB_TOP_COLUMNS, FB_BOTTOM_COLUMNS };
+        const int rows[2] = { FB_TOP_ROWS, FB_BOTTOM_ROWS };
+        int i;
+        for (i = 0; i < 2; i++) {
+            const unsigned char *p;
+            if (!fb_screen_in_bounds(s2[i], cols[i], rows[i], MEM_SIZE)) continue;
+            if (!full && hwp_active() &&
+                hw_display_pending(g_mem + s2[i]->address, s2[i]->stride, s2[i]->format,
+                                   cols[i], rows[i])) {
+                skip |= 1 << i;
+                continue;
+            }
+            /* Gemeldeter Leser: ausstehende Ergebnisse genau in diesen Bytes
+               zuerst in den Gast, gelesen wird ueber die Zweitansicht. Teilt
+               der Framebuffer eine Seite mit einem Nachbarpuffer, dessen
+               Ergebnis noch aussteht (Doppelpufferung: Ende des einen =
+               Anfang des anderen), bleibt dieses ungelesen. */
+            p = gpu_pica_guest_access(g_mem + s2[i]->address,
+                                      (uint32_t)screen_bytes(s2[i], cols[i], rows[i]), 0,
+                                      "bild");
+            if (p != NULL) view[i] = p - s2[i]->address;
+        }
+    }
+    memset(g_rgb, 0, sizeof(g_rgb));
+    if (!(skip & 1))
+        fb_blit_screen(g_rgb, FB_W, FB_H, 0, 0, FB_TOP_COLUMNS, FB_TOP_ROWS, view[0], MEM_SIZE,
+                       &ft);
+    if (!(skip & 2))
+        fb_blit_screen(g_rgb, FB_W, FB_H, FB_BOTTOM_X, FB_BOTTOM_Y, FB_BOTTOM_COLUMNS,
+                       FB_BOTTOM_ROWS, view[1], MEM_SIZE, &fb);
+    g_rgb_skip = skip;
 }
 
 /* M17: Kanvas in interner Aufloesung auf der GPU (HW-Renderer). Dieselben
@@ -127,6 +176,7 @@ static void compose_frame(void) {
  * kommen aus g_rgb. */
 static void present_frame(void) {
     HwpScreen scr[2];
+again:
     memset(scr, 0, sizeof(scr));
     scr[0].valid = g_top.valid;
     scr[0].address = g_top.address;
@@ -144,7 +194,12 @@ static void present_frame(void) {
     scr[1].dy = BOT_Y;
     scr[1].columns = FB_BOTTOM_COLUMNS;
     scr[1].rows = FB_BOTTOM_ROWS;
-    hwp_frame(g_mem, MEM_SIZE, scr, g_rgb);
+    if (hwp_frame(g_mem, MEM_SIZE, scr, g_rgb, g_rgb_skip) != 0) {
+        /* Ein ausgelassener Bildschirm hat inzwischen keine GPU-Flaeche mehr
+           (z. B. neuer Transfer dazwischen): doch dekodieren. */
+        compose_frame(1);
+        goto again;
+    }
 }
 
 static int present_pane(const WinPresentInfo *in) {
@@ -154,6 +209,9 @@ static int present_pane(const WinPresentInfo *in) {
 }
 
 static void save_shot(const char *path) {
+    /* Die Hauptschleife dekodiert vor einer geplanten Aufnahme vollstaendig;
+       sonst (Programmende) jetzt nachholen. */
+    if (g_rgb_skip) compose_frame(1);
     if (fb_write_bmp(path, g_rgb, FB_W, FB_H)) {
         printf("Screenshot: %s (%dx%d: oben %dx%d, unten %dx%d)\n", path, FB_W,
                FB_H, FB_TOP_COLUMNS, FB_TOP_ROWS, FB_BOTTOM_COLUMNS, FB_BOTTOM_ROWS);
@@ -511,7 +569,27 @@ int main(int argc, char **argv) {
         press_apply(&hi, frames, hle_gsp_guest_frames());
         hle_hid_set_input(&hi);
 
-        compose_frame();
+        {
+            /* Vollstaendig dekodieren, wenn aus diesem Bild eine Aufnahme
+               wird: jetzt (--shot-every) oder am Anfang des naechsten
+               Durchlaufs (Ende per --frames/--frames-guest; der Gast-Zaehler
+               steigt je Durchlauf hoechstens um eins). Sonst lassen
+               ausstehende GPU-Bildschirme das Ruecklesen aus. */
+            int full = 0;
+            if (shot != NULL) {
+                unsigned g = hle_gsp_guest_frames();
+                if ((frames_limit >= 0 && frames + 1 >= frames_limit) ||
+                    (guest_limit >= 0 && (int)g + 1 >= guest_limit))
+                    full = 1;
+                if (shot_every > 0) {
+                    if (shot_guest ? (gast_shot_next + shot_every <= (int)g)
+                                   : (frames > 0 && frames >= shot_from &&
+                                      (frames % shot_every) == 0))
+                        full = 1;
+                }
+            }
+            compose_frame(full);
+        }
         win_blit(g_rgb, FB_W, FB_H);
         if (hwp_active()) present_frame();
         if (shot != NULL && shot_every > 0) {

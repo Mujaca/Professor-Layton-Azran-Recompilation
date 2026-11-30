@@ -207,7 +207,19 @@ Ab M4 sind Bildvergleiche zulässig, vorher nicht.
     Folgeschritt (vom Nutzer gewaehlt 2026-11-30): die zwei verbliebenen
     Wartestellen je Halbbild (CPU-DisplayTransfer auf dem Bildschirmziel,
     Textur ueber dem Figurenziel) ohne synchrones Ruecklesen bedienen.
-    Stand 2026-11-30: begonnen, Branch readback2.
+    Stand 2026-11-30 (Branch readback2, nicht gemergt): umgesetzt. Der
+    DisplayTransfer aus einem ausstehenden Ziel wird selbst veroeffentlicht
+    (GPU-Kopie der Quelle, gerechnet erst beim Lesen mit demselben Kern),
+    Texturen ueber einem ausstehenden Ziel bekommen die Zeilen per Shader aus
+    dessen GPU-Kopie, MemoryFill ueber Anfang/Ende stutzt statt zu lesen.
+    Native Bilder bitgleich zu master (froenborg 89/89 Skala 1 und 3 inkl.
+    hd, Software-Renderer, Raetsel-Lauf 150/150), M9-Werte unveraendert,
+    `--repro` gleich. 3D-Dialog `rueck_ms` je 5 s Skala 1 126-135 -> 0,
+    Skala 3 327-336 -> 0, GX je Gast-Frame -2 bis -4 ms, Gast-fps 29,9 wie
+    master (docs/GAME_NOTES.md "Folgeschritt: Transfer und Textur ohne
+    Ruecklesen"). Rest: eine Textur liest ~0,5x je Gast-Frame einen
+    verzoegerten Transfer (ohne gemessenes Warten); Titel weiter
+    TextureCopy/DMA.
 11. **Weitere offene Themen** (Sammelliste 2026-11-30, nicht begonnen):
     scharfe Schrift per Texturersatz (Mod-Stufe, siehe 5), `draw.*` fuer
     Lua, RomFS-Mods mit laengeren Texten/neuen Archiv-Eintraegen,

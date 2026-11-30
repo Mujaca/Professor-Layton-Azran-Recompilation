@@ -714,6 +714,68 @@ Titel auf 60):
 * Raetsel 001: in Echtzeit nicht messbar (Eingaben treffen nicht, siehe
   Arbeitspaket 8); deterministisch bitgleich (docs/ROADMAP.md).
 
+### Folgeschritt: Transfer und Textur ohne Ruecklesen (2026-11-30, Branch readback2)
+
+**Befund vorher** (master c4d7345, `HLE_RBTRACE`, deterministisch, Dialog
+g4450-5050, GPU zu der Zeit langsam: `rueck_ms` ~1,8 s je 5 s, GX ~42 ms je
+Gast-Frame): je Gast-Frame ~3x `transfer_quelle` (Bildschirmziel direkt nach
+dem Listenende, ~0,1 ms Abstand) und ~2x `textur` (~3 ms Abstand): die
+512x512-RGB8-Textur `0x1F070800` und das Figurenziel selbst, das das Spiel
+als 512x1024-RGBA8-Textur ab `0x1F112280` sampelt; dazu ~1x `memfill`.
+
+**Umsetzung** (runtime/gpu/hw_d3d11.c, Kommentar vor `HwPub`):
+* Jedes RGBA8-Farbergebnis (ganze 8x8-Kacheln) bekommt beim
+  Veroeffentlichen zusaetzlich eine GPU-Kopie.
+* DisplayTransfer aus einem solchen Ergebnis (gekachelt -> linear, kein
+  Flip+Crop): die GPU kopiert die Quelle in eine eigene Staging-Textur, der
+  Transfer wird selbst ein veroeffentlichter Eintrag ueber dem Framebuffer.
+  Erst beim Lesen entstehen die Quellbytes (color_to_guest) und laeuft der
+  Transfer mit demselben Kern wie bisher (`gpu_pica_display_transfer_buf`) -
+  bitgleich fuer alle Formate, Mittelungen und Flip. Die Anzeige nimmt die
+  GPU-Anzeigeflaeche ohne Hash, solange der Transfer aussteht; `main.c`
+  dekodiert solche Bildschirme nur vor Aufnahmen.
+* Texturen ueber einem ausstehenden Ergebnis (RGBA8/RGB8): die betroffenen
+  Kachelzeilen rechnet ein Pixelshader Byte fuer Byte aus der GPU-Kopie
+  (Umkehrung von color_to_guest) und den uebrigen Gastbytes. Weitere
+  Ergebnisse im Texturbereich, die so nicht gehen (ein verzoegerter Transfer
+  hinter dem Figurenziel), werden vorher gelesen.
+* MemoryFill ueber Anfang/Ende eines Ergebnisses (das Bildschirmziel
+  `0x1F2A2300` wird oben als 240x400, unten als 240x320 geloescht) stutzt es,
+  statt es zu lesen.
+* Neue Lesestelle, die vorher keine war: `main.c` las das CPU-Bild bisher
+  direkt; ueber eine Seite, die der angezeigte Framebuffer mit dem naechsten
+  (ausstehenden) teilt, forderte das dessen Ergebnis an. Jetzt gemeldeter
+  Leser ueber die Zweitansicht.
+
+**Bitgleich zu master:** froenborg `--every 50` Skala 1 (89/89), Skala 3
+(89 + 89 hd), Software-Renderer (89/89), `fixture-raetsel1 --target 7500
+--every 50` (150/150), `--repro` froenborg/raetsel1 je 89/89; M9-Werte
+(rendercmp soft/hw) unveraendert (oben MAD 0,604, unten 0,002).
+
+**Messwerte** (RTX 5070 Ti, normale GPU-Phase, kein fremder port.exe; GX =
+Befehlszeit des GX-Workers je Gast-Frame, `rueck_ms` je 5 s):
+
+| Szene | master GX / rueck_ms / Gast-fps | readback2 GX / rueck_ms / Gast-fps |
+|---|---|---|
+| Dialog deterministisch Skala 1 | 23,2-23,6 ms / 124-129 | 21,5-21,7 ms / 0 |
+| Dialog deterministisch Skala 3 | 24,6-25,1 ms / 311-315 | 21,6-22,0 ms / 0 |
+| 3D-Dialog Echtzeit Skala 1 (2 Laeufe) | 23,7-24,2 ms / 126-135 / 29,9 | 21,9-22,4 ms / 0 / 29,9 |
+| 3D-Dialog Echtzeit Skala 3 (2 Laeufe) | 25,5-26,1 ms / 327-336 / 29,9 | 21,9-22,3 ms / 0 / 29,9 |
+| Titel Echtzeit Skala 1 (2 Laeufe) | 7,6-9,7 ms / 559-847 / 59,8 | 5,5-6,9 ms / 330-456 / 59,8 |
+| Titel Echtzeit Skala 3 (2 Laeufe) | 8,9-10,3 ms / 753-955 / 59,8 | 6,3-8,0 ms / 520-736 / 59,8 |
+
+Dialog ab g4450 (deterministisch) bzw. g4550, Titel g1800-2500. Waehrend
+eines frueheren Laufs in einer langsamen GPU-Phase (master `rueck_ms` ~1,8 s
+je 5 s, GX ~42 ms) kam readback2 kurz darauf auf `rueck_ms` 46-49 und GX
+~22 ms (Zwischenstand vor dem Stutzen beim MemoryFill; nicht gleichzeitig
+gemessen, die GPU-Phase kann gewechselt haben).
+
+* Rest im Dialog: ~0,5x je Gast-Frame `textur` auf dem verzoegerten
+  Transfer bei `0x1F300000` (liegt im 512x1024-Texturbereich hinter dem
+  Figurenziel), ~9 ms nach dem Transfer, gemessen ohne Warten; bei sehr
+  langsamer GPU kann hier noch gewartet werden. Titel/Menue: weiter
+  TextureCopy/DMA und der Schattenvergleich (nicht Teil dieses Schritts).
+
 ## Daily Puzzle / SpotPass-Download (2026-11-27, Branch boss-service, in master a2984da)
 
 Weg: Titel -> Bonuses (Slot waehlen) -> Daily Puzzle -> Begruessung
