@@ -171,6 +171,13 @@ SCENES["daily-puzzle"] = dict(
 SCENES["froenborg"] = dict(
     fixture="froenborg", target=4450, presses=continue_presses(1),
     desc="Continue Slot 1 (Prologue End): 3D-Dialogszene in Froenborg")
+SCENES["lupe"] = dict(
+    fixture="froenborg", target=7300,
+    presses=continue_presses(1) + [touch(g, (160, 120), 8) for g in range(4350, 7051, 150)] +
+    [touch(7200, (295, 20), 8)],
+    desc="Continue Slot 1, Dialog und Lupen-Tutorial weitertippen, Lupensymbol "
+         "(295,20) antippen: Lupenmodus im Luftschiff, Lupe Mitte oben (ab ~g7210); "
+         "Test des Beispiel-Mods mods-examples/magnifier-mouse")
 SCENES["raetsel1"] = dict(
     fixture="raetsel1", target=4450, presses=continue_presses(2),
     desc="Continue Slot 2: Spielstand direkt nach Raetsel 001 (erster Speicherpunkt) "

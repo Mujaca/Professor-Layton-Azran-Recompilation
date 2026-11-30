@@ -430,7 +430,7 @@ def compile_and_run(gen_c, harness_c, out_c, exe):
     runtime = os.path.join(ROOT, "runtime")
     cmd = [zig, "cc", "-std=c11", "-O1", "-I", os.path.join(runtime, "cpu"),
            out_c, os.path.join(runtime, "cpu", "arm_cpu.c"),
-           os.path.join(runtime, "cpu", "arm_trace.c"),
+           os.path.join(runtime, "cpu", "arm_trace.c"), os.path.join(runtime, "cpu", "arm_hooks.c"),
            os.path.join(runtime, "workarounds.c"), "-o", exe]
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode != 0:

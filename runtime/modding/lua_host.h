@@ -15,6 +15,8 @@
  *                           Staffelstab): on_frame-Funktionen; liefert die
  *                           Eingabe-Ueberschreibung (input.set) bis zum
  *                           naechsten VBlank.
+ *   mlua_hook_*(...)        Funktions-Hooks (Stufe C): aus arm_hook_enter
+ *                           auf dem Stabhalter (runtime/modding/mod_hooks.c).
  *
  * Alle Lua-Aufrufe laufen auf dem jeweiligen Stabhalter (bzw. beim Start auf
  * dem Hauptthread vor dem Gast), nie parallel. Lua laeuft auf dem Host und
@@ -39,12 +41,16 @@ typedef struct {
 } MluaMemOps;
 
 /* Maus in Touchscreen-Pixeln (0..319, 0..239 im Touchscreen; ausserhalb
- * auch negativ/groesser). over_window = Zeiger ueber einem Spielfenster. */
+ * auch negativ/groesser). over_window = Zeiger ueber einem Spielfenster.
+ * top_x/top_y: dieselbe Position in Pixeln des oberen Bildschirms
+ * (0..399, 0..239), inside_top = Zeiger darueber. */
 typedef struct {
     int over_window;
     int x, y;
     int inside_touch;
     int down;
+    int top_x, top_y;
+    int inside_top;
 } MluaMouse;
 
 enum { MLUA_CURSOR_ARROW = 0, MLUA_CURSOR_HIDDEN = 1, MLUA_CURSOR_CROSSHAIR = 2 };
@@ -92,6 +98,28 @@ static inline void mlua_apply_override(HidRingInput *in, const MluaInputOverride
     if (m & MLUA_IN_TOUCH_X) in->touch_x = ov->v.touch_x;
     if (m & MLUA_IN_TOUCH_Y) in->touch_y = ov->v.touch_y;
 }
+
+/* Funktions-Hooks (Stufe C). Werte wie ARM_HOOK_* (runtime/cpu/arm_hooks.h). */
+enum { MLUA_HOOK_BEFORE = 1u, MLUA_HOOK_AFTER = 2u, MLUA_HOOK_REPLACE = 4u };
+
+/* Anbindung an die Hook-Tabelle des generierten Codes (testbar ohne Gast).
+ * find: 1 = Funktionsanfang (*idx), 0 = keiner (*prev = naechster davor),
+ *       -1 = Funktionsanfang ohne Uebersetzung (Stub).
+ * set_flags: Hook-Arten (MLUA_HOOK_*) der Funktion idx; 0 = keine. */
+typedef struct {
+    int (*find)(uint32_t addr, uint32_t *idx, uint32_t *prev);
+    void (*set_flags)(uint32_t idx, uint32_t flags);
+} MluaHookOps;
+
+/* Vor mlua_init setzen (hook.* im Hauptchunk); NULL = hook.* liefert Fehler. */
+void mlua_set_hook_ops(const MluaHookOps *ops);
+/* Aufrufe aus arm_hook_enter (Stabhalter). regs = r0..r15 des Gast-Threads
+ * (lesen/schreiben), addr = Funktionsanfang (regs.pc im Hook).
+ * mlua_hook_replace: 1 = ein replace-Hook lief (Rumpf entfaellt), 0 = keiner
+ * bzw. Fehler (Rumpf laeuft). entry = Register beim Eintritt (nur lesend). */
+void mlua_hook_before(uint32_t idx, uint32_t addr, uint32_t regs[16]);
+int mlua_hook_replace(uint32_t idx, uint32_t addr, uint32_t regs[16]);
+void mlua_hook_after(uint32_t idx, uint32_t addr, uint32_t regs[16], const uint32_t entry[16]);
 
 /* Liefert die Zahl der Mods mit main.lua (0 = Lua inaktiv). */
 int mlua_init(const char *mods_dir, const MluaMemOps *mem);

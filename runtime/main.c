@@ -203,6 +203,11 @@ static void press_apply(HleHidInput *hi, int frame, unsigned guest) {
  * Spieleingabe: ein Lauf darf nicht von Fenster oder Tastatur abhaengen. */
 static void mods_mouse(MluaMouse *m) {
     m->over_window = win_mouse_touch(&m->x, &m->y, &m->inside_touch, &m->down);
+    /* Kanvas: oberer Bildschirm bei (0,0), Touchscreen bei (BOT_X, BOT_Y). */
+    m->top_x = m->over_window ? m->x + BOT_X : -1;
+    m->top_y = m->over_window ? m->y + BOT_Y : -1;
+    m->inside_top = m->over_window && m->top_x >= 0 && m->top_x < FB_TOP_COLUMNS &&
+                    m->top_y >= 0 && m->top_y < FB_TOP_ROWS;
 }
 
 /* Startfehler: port.exe hat ohne --console kein Konsolenfenster, deshalb

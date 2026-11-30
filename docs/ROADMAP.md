@@ -87,6 +87,10 @@ Ab M4 sind Bildvergleiche zulässig, vorher nicht.
    API `on_load/on_frame/mem/input/host/guest/log`, Beispiel-Mods in
    `mods-examples/`; deterministischer Nachweis (lesender Mod bildgleich,
    `input.set` == `--press`) in docs/MODDING.md, "Stand Stufe B".
+   Stand 2026-11-30 (Branch mod-hooks): Stufe C umgesetzt (Hook-Pruefung
+   am Anfang jeder uebersetzten Funktion, `hook.before/after/replace` mit
+   `regs`; ohne Mods froenborg 89/89 bitgleich zu master, Kosten in
+   docs/MODDING.md, "Stand Stufe C").
    QoL-Ideen (als Beispiel-Mods, nicht in der Runtime):
    - Lupenmodus: Lupe folgt dem Mauszeiger, Klick untersucht; eigener
      Cursor nur in diesem Modus (braucht Spielzustand -> Lua, Stufe B).

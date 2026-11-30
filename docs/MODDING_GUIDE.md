@@ -132,7 +132,7 @@ is safe.
 | `mem.write_u8/u16/u32/f32(addr, v)` | write game memory |
 | `input.get()` | `{a, b, x, y, l, r, start, select, up, down, left, right, circle_x, circle_y, touch, touch_x, touch_y}` as the game will see it this frame |
 | `input.set{...}` | override any of these fields until the next VBlank (only inside `on_frame`); buttons `true/false`, `circle_*` -156..156, `touch_x` 0..319, `touch_y` 0..239 (clamped) |
-| `host.mouse()` | `{x, y, inside_touch, down, over_window}`: mouse in touch-screen pixels, also without a click; works with one window and with `--split-screens` |
+| `host.mouse()` | `{x, y, inside_touch, down, over_window, top_x, top_y, inside_top}`: mouse in touch-screen pixels (and `top_x/top_y` in top-screen pixels), also without a click; works with one window and with `--split-screens` |
 | `host.key(name)` | is a host key held? Names as in `port.ini` (`"F6"`, `"A"`, `"SPACE"`, `"0x41"`); read-only, the key still works normally |
 | `host.set_cursor(mode)` | `"arrow"`, `"hidden"` or `"crosshair"` over the game windows |
 | `guest.frame()`, `guest.vblank()`, `guest.time_ns()` | game frame, VBlank counter, game time since start in ns |
@@ -140,6 +140,53 @@ is safe.
 | `require("name")` | load `scripts/name.lua` of the same mod (`a.b` = `scripts/a/b.lua`) |
 
 Invalid addresses, unknown input fields or key names raise a Lua error.
+
+### Function hooks
+
+Every translated game function can run Lua code before, after or instead of
+its body. `addr` is the address of the function's first instruction (the
+`fn_XXXXXXXX` name in the generated C code, `build/gen_boot.c`):
+
+```lua
+-- change the first argument
+hook.before(0x00123450, function(regs)
+  regs.r0 = 1
+end)
+
+-- look at (and change) the result; entry = registers when the body started
+hook.after(0x00123450, function(regs, entry)
+  log(string.format("f(%d) = %d", entry.r0, regs.r0))
+end)
+
+-- skip the body; return value(s) go to r0 (and r1)
+hook.replace(0x00123450, function(regs)
+  return 42
+end)
+```
+
+| Item | Description |
+|---|---|
+| `hook.before(addr, fn)` | `fn(regs)` before the body; change arguments in `regs.r0..r3` |
+| `hook.after(addr, fn)` | `fn(regs, entry)` after the body; `regs.r0`/`r1` hold the result and may be changed; `entry` = registers at body entry (after all before hooks), read-only |
+| `hook.replace(addr, fn)` | `fn(regs)` instead of the body. Returns `r0[, r1]`: integer (masked to 32 bits), `true`/`false` (1/0) or `nil` (register unchanged). The function then returns to its caller like `bx lr` |
+| `regs.r0` ... `regs.r15`, `regs.sp`, `regs.lr`, `regs.pc` | read (0..0xFFFFFFFF) and write (integer) the game thread's registers; `pc` (= `r15`) is the function address and read-only. Valid only while the hook runs |
+
+* An address that is not the start of a translated function raises a Lua
+  error that names the nearest function start before it.
+* Hooks run on the game thread that calls the function, while all other game
+  threads wait, so `mem.*` is safe inside a hook. `input.set` is only
+  allowed in `on_frame`.
+* Several mods may hook the same function: before/after hooks run in mod
+  order (ascending priority); for `hook.replace` the higher priority wins
+  and the conflict is logged.
+* Same sandbox, instruction budget (per hook call) and error handling as
+  other callbacks: an error disables the mod and removes all its hooks; the
+  original body runs again.
+* Hooks cost nothing measurable while no hook is registered. A hook that is
+  called very often (thousands of times per frame) slows the game down.
+* `hook.before`/`hook.after` do not change the game's timing in
+  `--deterministic` runs; `hook.replace` skips the body's work and
+  therefore shifts the virtual time slightly.
 
 ### Sandbox and limits
 
@@ -150,7 +197,7 @@ Invalid addresses, unknown input fields or key names raise a Lua error.
 * `math.random` has a fixed seed; the only clock is `guest.time_ns()`.
   Avoid relying on `pairs` order over table keys or `tostring(table)` if
   your mod must be reproducible.
-* Each call (main chunk, `on_load`, every `on_frame`) may run at most
+* Each call (main chunk, `on_load`, every `on_frame`, every hook call) may run at most
   50 million Lua instructions; the VM may use at most 256 MiB.
 * An error (syntax, runtime, budget) is logged with file, line and stack
   traceback; that mod is then disabled, the game and other mods continue.
@@ -158,25 +205,35 @@ Invalid addresses, unknown input fields or key names raise a Lua error.
 
 ### Examples
 
-`mods-examples/` contains two Lua mods (our own code, no game content).
+`mods-examples/` contains three Lua mods (our own code, no game content).
 Copy one into `mods/` to try it:
 
 * `frame-log` only reads and logs (memory, input, time; uses `require`).
 * `input-demo`: hold **F6** to touch the touch screen at the mouse position
   without clicking; the pointer becomes a crosshair over the touch screen.
   It also taps "New Game" once at game frame 2550.
+* `magnifier-mouse` (uses function hooks): in investigation mode the
+  magnifying glass on the top screen follows the mouse (no click needed),
+  a left click on the top screen investigates, and the Windows pointer is
+  hidden over the top screen while the mode is active. Outside the mode
+  nothing changes. It only *reads* the magnifier position and moves it by
+  generating stylus slides, exactly like a player would.
 
 ```powershell
 Copy-Item -Recurse mods-examples\input-demo mods\input-demo
 .\out\port.exe --mods
 ```
 
+To try the magnifier mod: copy it, start with `--mods`, continue a save
+game and tap the magnifying-glass icon (top right of the touch screen) to
+enter investigation mode, then move the mouse over the top screen:
+
+```powershell
+Copy-Item -Recurse mods-examples\magnifier-mouse mods\magnifier-mouse
+.\out\port.exe --mods
+```
+
 ## Not available yet
 
-* **Function hooks** (run Lua before/after/instead of a game function) –
-  planned as stage C.
 * **Drawing** (`draw.text`, `draw.rect` overlays).
 * Longer replacement text, adding archive entries.
-
-Planned quality-of-life example: the magnifying glass in investigation mode
-follows the mouse and a click investigates.

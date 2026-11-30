@@ -15,7 +15,10 @@ Geprueft:
 * Fehler-Isolation: Fehler mit Traceback geloggt, nur dieser Mod aus,
   Syntaxfehler in main.lua,
 * Instruktionsbudget: Endlosschleife (auch in pcall/xpcall/coroutine) wird
-  abgebrochen, der Mod deaktiviert, andere laufen weiter.
+  abgebrochen, der Mod deaktiviert, andere laufen weiter,
+* Funktions-Hooks (Stufe C) auf einer falschen Funktionstabelle:
+  Adresspruefung, regs/entry, before/after/replace, Rueckgabewerte,
+  Prioritaet/Konflikt, Fehler und Budget im Hook, Flags.
 """
 import os
 import shutil
@@ -70,10 +73,21 @@ def make_mods(name, mods):
     return root
 
 
-def run(root, vblanks, budget=None, timeout=60):
-    args = [EXE, root, str(vblanks)] + ([str(budget)] if budget else [])
+def run(root, vblanks, budget=None, timeout=60, hooks=False):
+    args = [EXE, root, str(vblanks)] + ([str(budget or 50000000)] if budget or hooks else [])
+    args += ["hooks"] if hooks else []
     p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
     return p.returncode, p.stdout
+
+
+def flag_seq(out, idx):
+    """Flag-Werte einer Funktion in Reihenfolge, Wiederholungen zusammengefasst."""
+    seq = []
+    for ln in lines(out, "[test] flags idx=%d " % idx):
+        v = ln.split("f=")[1]
+        if not seq or seq[-1] != v:
+            seq.append(v)
+    return seq
 
 
 def lines(out, prefix):
@@ -137,7 +151,7 @@ log("bad-neg", ok)
 ok, e = pcall(input.set, {a = true})
 log("set-outside", ok)
 local m = host.mouse()
-log("mouse", m.x, m.y, m.inside_touch, m.down, m.over_window)
+log("mouse", m.x, m.y, m.inside_touch, m.down, m.over_window, m.top_x, m.top_y, m.inside_top)
 log("keys", host.key("F5"), host.key("A"), pcall(host.key, "NOPE"))
 host.set_cursor("crosshair")
 log("cursor-bad", pcall(host.set_cursor, "fancy"))
@@ -195,6 +209,49 @@ end)
 '''
 LOOP_LOAD = "while true do end\n"
 
+# Funktions-Hooks (Stufe C) auf der falschen Funktionstabelle des Treibers:
+# 0x00100000 (idx 0, Rumpf r0 = 7), 0x00100100 (idx 1, Rumpf r0 *= 2),
+# 0x00100201 Stub ohne Uebersetzung. Je VBlank ruft der Treiber idx 0 und idx 1 mit
+# r0 = VBlank-Index, r1 = 100, sp = 0x0FFFFF00, lr = 0x00100050.
+HOOKS = r'''
+local F1 = 0x00100100
+local ok, e = pcall(hook.before, 0x00100104, function() end)
+log("err-mid", ok, e:find("kein Funktionsanfang", 1, true) ~= nil, e:find("0x00100100", 1, true) ~= nil)
+ok, e = pcall(hook.after, 0x00100200, function() end)
+log("err-thumb", ok, e:find("ohne Uebersetzung", 1, true) ~= nil)
+ok, e = pcall(hook.before, 0x000FFFF0, function() end)
+log("err-low", ok, e:find("vor der ersten", 1, true) ~= nil)
+log("err-fn", pcall(hook.replace, F1, 5))
+local saved
+hook.before(F1, function(r)
+  saved = r
+  log("before", r.r0, r.r1, string.format("%08X %08X %08X", r.pc, r.lr, r.sp))
+  r.r1 = r.r1 + 1
+  log("before-errs", pcall(function() r.pc = 1 end), pcall(function() return r.r16 end))
+end)
+hook.after(F1, function(r, entry)
+  log("after", r.r0, r.r1, entry.r0, entry.r1, entry.r15 == F1, pcall(function() entry.r0 = 1 end))
+  r.r0 = r.r0 + 1000
+end)
+on_frame(function()
+  local v = guest.vblank()
+  if v == 2 then
+    log("outside", pcall(function() return saved.r0 end))
+    hook.replace(F1, function(r) return r.r0 * 3, -1 end)
+  end
+  if v == 3 then hook.replace(F1, function(r) return nil end) end
+  if v == 4 then hook.replace(F1, function(r) return true end) end
+  if v == 5 then hook.replace(F1, function(r) return "x" end) end
+end)
+'''
+
+# Zwei Mods ersetzen idx 0: hoehere Prioritaet gewinnt (Konflikt geloggt);
+# ein dritter haengt mit before in einer Endlosschleife (Budget) und wird
+# deaktiviert, die Flags von idx 0 bleiben (replace der anderen).
+HOOK_LO = r'''hook.replace(0x00100000, function(r) return 11 end)'''
+HOOK_HI = r'''hook.replace(0x00100000, function(r) return 22 end)'''
+HOOK_LOOP = r'''hook.before(0x00100000, function(r) if guest.vblank() == 2 then while true do end end end)'''
+
 
 def main():
     build()
@@ -240,7 +297,7 @@ def main():
     check("bad-read false true" in log and "bad-write false true" in log and "bad-neg false" in log,
           "ungueltige Adresse = Lua-Fehler")
     check("set-outside false" in log, "input.set ausserhalb on_frame = Fehler")
-    check("mouse 12 34 true false true" in log, "host.mouse")
+    check("mouse 12 34 true false true 52 274 false" in log, "host.mouse (inkl. top_x/top_y/inside_top)")
     check("keys true false false" in log, "host.key (unbekannter Name = Fehler)")
     check("[test] cursor=2" in out and "cursor-bad false" in log, "host.set_cursor")
     fr = [ln.split()[2:] for ln in lines(out, "[mod:api] frame")]
@@ -294,6 +351,45 @@ def main():
     root = make_mods("budget-load", {"loop": (0, {"scripts/main.lua": LOOP_LOAD})})
     rc, out = run(root, 1, budget=2000000)
     check(rc == 0 and "Instruktionsbudget" in out, "Budget gilt auch im Hauptchunk")
+
+    # Funktions-Hooks (Stufe C)
+    root = make_mods("hooks", {"hk": (0, {"scripts/main.lua": HOOKS})})
+    rc, out = run(root, 6, hooks=True)
+    print(out, end="")
+    log = "\n".join(lines(out, "[mod:hk]"))
+    calls = [ln for ln in lines(out, "[test] call idx=1")]
+    check(rc == 0 and "err-mid false true true" in log, "hook: kein Funktionsanfang = Fehler mit naechstem Anfang davor")
+    check("err-thumb false true" in log and "err-low false true" in log and "err-fn false" in log,
+          "hook: Stub ohne Uebersetzung, Adresse vor erster Funktion, fehlende Funktion = Fehler")
+    check("before 0 100 00100100 00100050 0FFFFF00" in log and "before-errs false false" in log,
+          "hook.before: regs.r0/r1/pc/lr/sp lesen, pc nicht schreibbar, unbekanntes Register = Fehler")
+    check("after 0 101 0 101 true false" in log, "hook.after: Ergebnis und entry (nur lesend), Aenderung aus before sichtbar")
+    check("outside false" in log, "regs ausserhalb eines Hooks = Fehler")
+    check(len(calls) == 6 and "r0=000003E8 r1=00000065 replaced=0" in calls[0],
+          "before/after umschliessen den Rumpf (r0 = 2*0 + 1000)")
+    check(len(calls) == 6 and "r0=000003EB r1=FFFFFFFF replaced=1" in calls[1],
+          "hook.replace: zwei Rueckgabewerte -> r0, r1 (maskiert), Rumpf entfaellt")
+    check(len(calls) == 6 and "r0=000003EA r1=00000065 replaced=1" in calls[2], "hook.replace: nil = r0 unveraendert")
+    check(len(calls) == 6 and "r0=000003E9" in calls[3], "hook.replace: true = 1")
+    check(len(calls) == 6 and "r0=00000008 r1=00000065 replaced=0" in calls[4] and
+          "r0=0000000A" in calls[5] and "Rueckgabe muss nil, Ganzzahl oder boolean sein" in out and
+          "[mod:hk] deaktiviert" in out,
+          "hook.replace: falscher Rueckgabetyp = Fehler, Mod aus, Rumpf laeuft, Hooks weg")
+    check(flag_seq(out, 1) == ["1", "3", "7", "0"], "Flags folgen den Hooks (before, after, replace, deaktiviert)")
+    check("[test] flags-ende 0 0 0" in out, "mlua_shutdown nimmt alle Flags zurueck")
+
+    root = make_mods("hooks-prio", {"lo": (1, {"scripts/main.lua": HOOK_LO}),
+                                    "hi": (5, {"scripts/main.lua": HOOK_HI}),
+                                    "loop": (0, {"scripts/main.lua": HOOK_LOOP})})
+    rc, out = run(root, 4, budget=2000000, hooks=True)
+    c0 = lines(out, "[test] call idx=0")
+    check("[mods] Konflikt: hook.replace 0x00100000 in lo und hi, hi gewinnt" in out,
+          "hook.replace in zwei Mods: Konflikt geloggt")
+    check(len(c0) == 4 and all("r0=00000016 r1=00000064 replaced=1" in c for c in c0),
+          "hook.replace: hoehere Prioritaet gewinnt")
+    check("Instruktionsbudget" in out and "[mod:loop] deaktiviert" in out and
+          flag_seq(out, 0) == ["1", "5", "4", "0"],
+          "Budget gilt im Hook; Mod aus, Flags ohne seine Hooks neu")
 
     print("%d Fehler" % len(FAILS))
     return 1 if FAILS else 0

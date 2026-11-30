@@ -1256,6 +1256,250 @@ int main(void) {
     return False
 
 
+HOOK_ASM = {
+    # Aufrufer: double(5) + fact(3)
+    0x100000: """
+        push {r4, lr}
+        mov r0, #5
+        bl 0x100100
+        mov r4, r0
+        mov r0, #3
+        bl 0x100200
+        add r0, r0, r4
+        pop {r4, pc}
+    """,
+    # double: r0 *= 2, Zaehler in [0x1000] (Seiteneffekt des Rumpfs)
+    0x100100: """
+        add r0, r0, r0
+        mov r2, #0x1000
+        ldr r3, [r2]
+        add r3, r3, #1
+        str r3, [r2]
+        bx lr
+    """,
+    # fact (rekursiv)
+    0x100200: """
+        push {r4, lr}
+        mov r4, r0
+        cmp r0, #1
+        movle r0, #1
+        pople {r4, pc}
+        sub r0, r0, #1
+        bl 0x100200
+        mul r0, r4, r0
+        pop {r4, pc}
+    """,
+}
+
+HOOK_MAIN = r'''
+#include "arm_cpu.h"
+#include "arm_hooks.h"
+#include <stdio.h>
+#include <string.h>
+
+void fn_00100000(ArmCpu *c);
+static uint8_t mem[0x140000];
+static int fails, n_before, n_after, mode;
+static uint32_t entries[8];
+static uint32_t i_double, i_fact;
+#define CHECK(cond, msg) do { if (!(cond)) { printf("FAIL %s\n", msg); fails++; } } while (0)
+
+static void h_before(ArmCpu *c, uint32_t idx, uint32_t addr) {
+    n_before++;
+    if (idx == i_double && addr == 0x00100100u && mode == 1) c->r[0] = 6;
+}
+static int h_replace(ArmCpu *c, uint32_t idx, uint32_t addr) {
+    (void)idx; (void)addr;
+    if (mode == 2) { c->r[0] = 100; return 1; }
+    return 0;   /* lehnt ab: Rumpf laeuft */
+}
+static void h_after(ArmCpu *c, uint32_t idx, uint32_t addr, const uint32_t e[16]) {
+    (void)idx; (void)addr;
+    if (n_after < 8) entries[n_after] = e[0];
+    n_after++;
+    if (mode == 4) c->r[0] += 1;
+}
+
+static uint32_t run(int m, uint32_t *counter, uint32_t *sp, uint32_t *r4) {
+    ArmCpu c;
+    memset(mem, 0, sizeof(mem));
+    arm_cpu_init(&c, mem, sizeof(mem));
+    c.r[13] = 0x8000;
+    c.r[4] = 0xA4A4A4A4u;
+    mode = m;
+    n_before = n_after = 0;
+    fn_00100000(&c);
+    if (c.aborted) { printf("FAIL aborted\n"); fails++; }
+    memcpy(counter, mem + 0x1000, 4);
+    *sp = c.r[13];
+    *r4 = c.r[4];
+    return c.r[0];
+}
+
+int main(void) {
+    static const ArmHookOps ops = {h_before, h_replace, h_after};
+    uint32_t cnt, sp, r4, prev, idx, r;
+    arm_hooks_set_ops(&ops);
+    CHECK(arm_hook_lookup(0x00100100u, &i_double, &prev) == 1, "lookup double");
+    CHECK(arm_hook_lookup(0x00100200u, &i_fact, &prev) == 1, "lookup fact");
+    CHECK(arm_hook_lookup(0x00100104u, &idx, &prev) == 0 && prev == 0x00100100u, "lookup mitten in Funktion");
+    CHECK(arm_hook_lookup(0x000FFFF0u, &idx, &prev) == 0 && prev == 0, "lookup vor erster Funktion");
+
+    r = run(0, &cnt, &sp, &r4);
+    CHECK(r == 16 && cnt == 1 && n_before == 0 && n_after == 0, "ohne Flags unveraendert");
+    CHECK(sp == 0x8000u && r4 == 0xA4A4A4A4u, "ohne Flags: SP/r4 erhalten");
+
+    arm_hook_set_flags(i_double, ARM_HOOK_BEFORE);
+    r = run(1, &cnt, &sp, &r4);
+    CHECK(r == 18 && cnt == 1 && n_before == 1 && n_after == 0, "before aendert Argument");
+    arm_hook_set_flags(i_double, ARM_HOOK_BEFORE | ARM_HOOK_REPLACE);
+    r = run(2, &cnt, &sp, &r4);
+    CHECK(r == 106 && cnt == 0 && n_before == 1, "replace ersetzt den Rumpf (kein Seiteneffekt)");
+    CHECK(sp == 0x8000u && r4 == 0xA4A4A4A4u, "replace: SP/r4 erhalten");
+    r = run(3, &cnt, &sp, &r4);
+    CHECK(r == 16 && cnt == 1, "replace lehnt ab: Rumpf laeuft");
+    arm_hook_set_flags(i_double, 0);
+
+    arm_hook_set_flags(i_fact, ARM_HOOK_AFTER);
+    r = run(0, &cnt, &sp, &r4);
+    CHECK(r == 16 && n_after == 3, "after je rekursivem Aufruf");
+    CHECK(entries[0] == 1 && entries[1] == 2 && entries[2] == 3, "after: entry.r0 innen nach aussen");
+    r = run(4, &cnt, &sp, &r4);
+    CHECK(r == 26 && n_after == 3, "after aendert Ergebnis auf jeder Ebene");
+    CHECK(sp == 0x8000u && r4 == 0xA4A4A4A4u, "after: SP/r4 erhalten");
+    arm_hook_set_flags(i_fact, 0);
+
+    r = run(0, &cnt, &sp, &r4);
+    CHECK(r == 16 && cnt == 1 && n_before == 0 && n_after == 0, "Flags zurueck: wie ohne Hooks");
+    if (fails) return 1;
+    printf("OK\n");
+    return 0;
+}
+'''
+
+HOOK_LUA_MAIN = r'''
+#include "arm_cpu.h"
+#include "lua_host.h"
+#include "mod_hooks.h"
+#include <stdio.h>
+#include <string.h>
+
+void fn_00100000(ArmCpu *c);
+static uint8_t mem[0x140000];
+
+static int rd(void *ctx, uint32_t a, int size, uint32_t *out) {
+    (void)ctx;
+    if ((uint64_t)a + (uint64_t)size > sizeof(mem)) return 0;
+    *out = 0;
+    memcpy(out, mem + a, (size_t)size);
+    return 1;
+}
+static int wr(void *ctx, uint32_t a, int size, uint32_t v) {
+    (void)ctx;
+    if ((uint64_t)a + (uint64_t)size > sizeof(mem)) return 0;
+    memcpy(mem + a, &v, (size_t)size);
+    return 1;
+}
+
+int main(int argc, char **argv) {
+    static const MluaMemOps mops = {NULL, rd, wr};
+    ArmCpu c;
+    uint32_t cnt;
+    (void)argc;
+    mod_hooks_install();
+    if (mlua_init(argv[1], &mops) != 1) { printf("FAIL init\n"); return 1; }
+    arm_cpu_init(&c, mem, sizeof(mem));
+    c.r[13] = 0x8000;
+    fn_00100000(&c);
+    memcpy(&cnt, mem + 0x1000, 4);
+    printf("[test] r0=%u cnt=%u sp=%X\n", c.r[0], cnt, c.r[13]);
+    mlua_shutdown();
+    memset(mem, 0, 0x2000);
+    arm_cpu_init(&c, mem, sizeof(mem));
+    c.r[13] = 0x8000;
+    fn_00100000(&c);
+    printf("[test] nach shutdown r0=%u\n", c.r[0]);
+    return 0;
+}
+'''
+
+HOOK_LUA_SCRIPT = r'''
+local ok, e = pcall(hook.before, 0x00100104, function() end)
+log("mitte", ok, tostring(e):find("0x00100100", 1, true) ~= nil)
+hook.before(0x00100100, function(r) r.r0 = r.r0 + 1 end)
+hook.after(0x00100200, function(r, entry)
+  if entry.r0 == 3 then r.r0 = r.r0 + 100 end
+end)
+hook.replace(0x00100100, function(r)
+  mem.write_u32(0x1000, 41)
+  return r.r0 * 2
+end)
+'''
+
+
+def hook_tests(zig, runtime):
+    """Funktions-Hooks (Modding Stufe C): erzeugte Hook-Pruefung,
+    arm_hook_enter (before/replace/after, Rekursion, Flags 0 = unveraendert)
+    mit C-Rueckrufen und einmal durchgehend mit Lua (lua_host + mod_hooks)."""
+    img, _ = assemble(sorted(HOOK_ASM.items()))
+    res = cli.scanmod.scan(bytes(img), [(isa.ARM_BASE, "entry", False)])
+    gen = os.path.join(OUT, "gen_hooks.c")
+    cli.generate(res, gen)
+    src = open(gen, encoding="utf-8").read()
+    ok = True
+    if src.count("arm_hook_enter(c, ") != 3:
+        print("[hooks] FEHLER: Hook-Pruefung nicht in jeder Funktion")
+        ok = False
+    main_c = os.path.join(OUT, "hooks_main.c")
+    with open(main_c, "w", encoding="utf-8") as f:
+        f.write(HOOK_MAIN)
+    exe = os.path.join(OUT, "hooks.exe")
+    base = [zig, "cc", "-std=c11", "-O1", "-I", os.path.join(runtime, "cpu"), gen,
+            os.path.join(runtime, "cpu", "arm_cpu.c"), os.path.join(runtime, "cpu", "arm_trace.c"),
+            os.path.join(runtime, "cpu", "arm_hooks.c"), os.path.join(runtime, "workarounds.c")]
+    p = subprocess.run(base + [main_c, "-o", exe], capture_output=True, text=True)
+    if p.returncode != 0:
+        print("[hooks] COMPILE-FEHLER\n%s\n%s" % (p.stdout, p.stderr))
+        return False
+    r = subprocess.run([exe], capture_output=True, text=True)
+    if r.returncode != 0:
+        print("[hooks] FEHLER: %s" % (r.stdout.strip() or r.stderr.strip()))
+        ok = False
+
+    # Durchgehend mit Lua
+    import build as portbuild
+    import shutil
+    mods = os.path.join(OUT, "hooks_mods")
+    shutil.rmtree(mods, ignore_errors=True)
+    os.makedirs(os.path.join(mods, "h", "scripts"))
+    with open(os.path.join(mods, "h", "scripts", "main.lua"), "w", encoding="utf-8") as f:
+        f.write(HOOK_LUA_SCRIPT)
+    main_l = os.path.join(OUT, "hooks_lua_main.c")
+    with open(main_l, "w", encoding="utf-8") as f:
+        f.write(HOOK_LUA_MAIN)
+    exe_l = os.path.join(OUT, "hooks_lua.exe")
+    cmd = (base + ["-I", os.path.join(runtime, "modding"), "-I", os.path.join(runtime, "platform")]
+           + portbuild.lua_flags() + [os.path.join(runtime, "modding", "lua_host.c"),
+                                      os.path.join(runtime, "modding", "mod_hooks.c"), main_l]
+           + portbuild.lua_sources() + ["-o", exe_l])
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode != 0:
+        print("[hooks-lua] COMPILE-FEHLER\n%s\n%s" % (p.stdout, p.stderr[-3000:]))
+        return False
+    r = subprocess.run([exe_l, mods], capture_output=True, text=True)
+    out = r.stdout
+    # before: 5+1=6, replace: 6*2=12 (Rumpf entfaellt, Zaehler 41 vom Hook),
+    # after: fact(3)=6+100 -> 12+106 = 118; nach mlua_shutdown wieder 16.
+    want = ["[mod:h] mitte false true", "[test] r0=118 cnt=41 sp=8000", "[test] nach shutdown r0=16"]
+    for w in want:
+        if w not in out:
+            print("[hooks-lua] FEHLER: '%s' fehlt\n%s" % (w, out))
+            ok = False
+    if ok:
+        print("[hooks] OK")
+    return ok
+
+
 def discovery_tests():
     """Recompiler-Discovery: Interworking-Modus und Zeiger-Seeds.
 
@@ -1330,7 +1574,7 @@ def main():
         c_path, main_path = build_case(case, idx)
         exe = os.path.join(OUT, "case_%d.exe" % idx)
         cmd = [zig, "cc", "-std=c11", "-O1", "-I", os.path.join(runtime, "cpu"), main_path, c_path,
-               os.path.join(runtime, "cpu", "arm_cpu.c"), os.path.join(runtime, "cpu", "arm_trace.c"),
+               os.path.join(runtime, "cpu", "arm_cpu.c"), os.path.join(runtime, "cpu", "arm_trace.c"), os.path.join(runtime, "cpu", "arm_hooks.c"),
                os.path.join(runtime, "workarounds.c"), "-o", exe]
         p = subprocess.run(cmd, capture_output=True, text=True)
         if p.returncode != 0:
@@ -1349,6 +1593,8 @@ def main():
         failed += 1
     if not discovery_tests():
         failed += 1
+    if not hook_tests(zig, runtime):
+        failed += 1
     # Scheduler-/Kernel-Entscheidungen (reine Logik, ohne OS-Threads).
     print("[sched] pruefe Prioritaeten/Ticks/Wait-Index ...")
     r = subprocess.run([sys.executable, os.path.join(ROOT, "tests", "sched_selftest.py")],
@@ -1357,8 +1603,8 @@ def main():
     if r.returncode != 0:
         sys.stdout.write(r.stderr)
         failed += 1
-    total = len(CASES) + 3
-    print("\n%d/%d Tests inkl. Exklusiv-Monitor, Discovery und Scheduler bestanden" % (total - failed, total))
+    total = len(CASES) + 4
+    print("\n%d/%d Tests inkl. Exklusiv-Monitor, Discovery, Hooks und Scheduler bestanden" % (total - failed, total))
     return 1 if failed else 0
 
 
