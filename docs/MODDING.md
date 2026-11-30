@@ -319,6 +319,7 @@ beide (`mod_hooks_install()` in `hle_init` vor `mlua_init`).
 | `hook.after(addr, fn)` | `fn(regs, entry)` nach dem Rumpf; `regs.r0/r1` = Ergebnis (aenderbar), `entry` = Register beim Eintritt in den Rumpf (nach den before-Hooks), nur lesend |
 | `hook.replace(addr, fn)` | `fn(regs)` statt des Rumpfs; Rueckgabe `r0[, r1]`: Ganzzahl (auf 32 Bit maskiert), `true/false` = 1/0, `nil` = Register unveraendert |
 | `regs.r0`..`regs.r15`, `regs.sp`, `regs.lr`, `regs.pc` | lesen (0..0xFFFFFFFF), schreiben (Ganzzahl, maskiert) ausser `pc`/`r15` (= Funktionsanfang, nur lesend); nur innerhalb des Hooks gueltig |
+| `hook.*(addr, fn, when)` | optionale Eintrittsbedingung `when = {r0 = .., ..., r12 = .., sp = .., lr = ..}`: der Hook laeuft nur, wenn die Register beim Eintritt genau diese Werte haben (bei `after`: die Register, die der Rumpf sah). Geprueft in C (`mlua_hook_wants`, aus `arm_hook_enter`), ohne Lua; passt kein Hook, laeuft der Rumpf inline wie ohne Hook |
 
 `addr` muss ein Funktionsanfang sein (Bit 0 = Thumb wird ignoriert), sonst
 Lua-Fehler mit dem naechsten Funktionsanfang davor als Hinweis
@@ -401,6 +402,12 @@ Loslassen nach 8 Spielframes am Ziel oder am Rand des Wischbereichs;
 Linksklick ueber dem oberen Bildschirm = Antippen 160/120 fuer 3
 Spielframes. Kein Gastspeicher wird geschrieben. Zeiger ausgeblendet nur
 im Modus ueber dem oberen Bildschirm.
+ESC tippt das Lupensymbol (295,20) an und beendet den Modus.
+
+**Kosten.** Die Knotensuche `0x0027E7F8` laeuft 0-3 Mal je Spielframe
+(gezaehlt, `lupe` bis g7500); der Hook kostet also nichts Messbares. Die
+Bedingung steht trotzdem als `when = {lr = 0x001773A8, r1 = 0x81FBB1B2}`
+im Hook, damit Lua nur fuer den einen passenden Aufruf laeuft.
 
 **Nachweis (deterministisch, Testpfad statt Maus).**
 `test/testpath.lua` nach `scripts/` kopiert ersetzt `host.mouse()` durch
@@ -408,7 +415,8 @@ einen Skriptpfad und loggt die Lupenposition:
 
 ```
 mkdir scratch\mods-lupe; xcopy /E /I mods-examples\magnifier-mouse scratch\mods-lupe\magnifier-mouse
-copy mods-examples\magnifier-mouse	est	estpath.lua scratch\mods-lupe\magnifier-mouse\scriptspython tools/scene.py lupe --target 7560 --every 2 --every-from 7200 --mods scratch/mods-lupe --tag mod
+copy mods-examples\magnifier-mouse\test\testpath.lua scratch\mods-lupe\magnifier-mouse\scripts\
+python tools/scene.py lupe --target 7560 --every 2 --every-from 7200 --mods scratch/mods-lupe --tag mod
 ```
 
 Ergebnis: Modus erkannt ab g7218; Maus 300/180 -> Lupe nach 15 Spielframes

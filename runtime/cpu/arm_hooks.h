@@ -41,6 +41,9 @@ typedef struct {
     /* 1 = ersetzt (Rumpf entfaellt), 0 = Rumpf ausfuehren (z. B. Fehler) */
     int (*replace)(struct ArmCpu *c, uint32_t idx, uint32_t addr);
     void (*after)(struct ArmCpu *c, uint32_t idx, uint32_t addr, const uint32_t entry[16]);
+    /* Optional: welche Hook-Arten wollen diesen Eintritt (Bedingungen auf
+     * den Registern)? 0 = Rumpf laeuft inline wie ohne Hook. NULL = alle. */
+    uint32_t (*wants)(struct ArmCpu *c, uint32_t idx);
 } ArmHookOps;
 
 /* Vom generierten Code bereitgestellt. */

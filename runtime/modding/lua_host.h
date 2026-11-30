@@ -117,6 +117,10 @@ void mlua_set_hook_ops(const MluaHookOps *ops);
  * (lesen/schreiben), addr = Funktionsanfang (regs.pc im Hook).
  * mlua_hook_replace: 1 = ein replace-Hook lief (Rumpf entfaellt), 0 = keiner
  * bzw. Fehler (Rumpf laeuft). entry = Register beim Eintritt (nur lesend). */
+/* mlua_hook_wants: Hook-Arten (MLUA_HOOK_*) der Funktion idx, deren
+ * Bedingung (hook.*(addr, fn, when)) auf regs passt; reines C, kein Lua.
+ * 0 = die Funktion laeuft wie ohne Hook. */
+uint32_t mlua_hook_wants(uint32_t idx, const uint32_t regs[16]);
 void mlua_hook_before(uint32_t idx, uint32_t addr, uint32_t regs[16]);
 int mlua_hook_replace(uint32_t idx, uint32_t addr, uint32_t regs[16]);
 void mlua_hook_after(uint32_t idx, uint32_t addr, uint32_t regs[16], const uint32_t entry[16]);

@@ -10,7 +10,9 @@
 --   * macht aus einem Linksklick ueber dem oberen Bildschirm ein kurzes
 --     Antippen (untersuchen),
 --   * blendet den Windows-Zeiger nur waehrend des Modus ueber dem oberen
---     Bildschirm aus.
+--     Bildschirm aus,
+--   * beendet den Modus mit ESC (tippt das Lupensymbol oben rechts auf dem
+--     Touchscreen an, Touchscreen-Punkt 295,20).
 -- Ausserhalb des Modus setzt der Mod keine Eingabe und laesst den Zeiger in
 -- Ruhe. Er schreibt keinen Gastspeicher; er liest nur die Lupenposition.
 --
@@ -59,13 +61,15 @@ do
 end
 
 -- Modus-Erkennung: Knotenzeiger aus der Suche der Native, je Spielframe neu.
+-- Die Knotensuche laeuft sehr oft; die Bedingung (Ruecksprung + Schluessel)
+-- prueft der Port in C, Lua laeuft nur fuer den einen Aufruf je Spielframe.
 local node, seen = nil, -1000
 hook.after(FN_FIND_NODE, function(r, entry)
-  if entry.lr == LR_CURSOR_NATIVE and entry.r1 == KEY_CURSOR and r.r0 ~= 0 then
+  if r.r0 ~= 0 then
     node = r.r0
     seen = guest.frame()
   end
-end)
+end, { lr = LR_CURSOR_NATIVE, r1 = KEY_CURSOR })
 
 local cursor_mode = "arrow"
 local function set_cursor(mode)
@@ -87,6 +91,9 @@ local tx, ty = 160, 120
 local hold, at_target, tap_left = 0, 0, 0
 local last_frame = -1
 local was_down, pending_tap = false, false
+local esc_was, pending_exit = false, false
+local tap_x, tap_y = 160, 120
+local EXIT_X, EXIT_Y = 295, 20      -- Lupensymbol auf dem Touchscreen
 local active_before = false
 
 local function release()
@@ -102,7 +109,7 @@ on_frame(function(frame)
     if active_before then
       log(string.format("Lupenmodus aus (Spielframe %d)", frame))
       set_cursor("arrow")
-      state, lift, pending_tap = "idle", 0, false
+      state, lift, pending_tap, pending_exit = "idle", 0, false, false
     end
     active_before = false
     return
@@ -117,6 +124,17 @@ on_frame(function(frame)
   local down = m.down and m.inside_top
   if down and not was_down then pending_tap = true end
   was_down = down
+  local esc = host.key("ESC")
+  if esc and not esc_was then pending_exit = true end
+  esc_was = esc
+
+  -- ESC: Lupensymbol oben rechts auf dem Touchscreen antippen (beendet den
+  -- Modus wie ein Tippen auf das Symbol).
+  if pending_exit and state == "drag" and hold >= MIN_HOLD then release() end
+  if pending_exit and state == "idle" and lift == 0 then
+    pending_exit, pending_tap = false, false
+    state, tap_left, tap_x, tap_y = "tap", TAP_VBLANKS, EXIT_X, EXIT_Y
+  end
 
   local new_frame = frame ~= last_frame
   last_frame = frame
@@ -126,10 +144,10 @@ on_frame(function(frame)
   if pending_tap and state == "drag" and hold >= MIN_HOLD then release() end
   if pending_tap and state == "idle" and lift == 0 then
     pending_tap = false
-    state, tap_left = "tap", TAP_VBLANKS
+    state, tap_left, tap_x, tap_y = "tap", TAP_VBLANKS, 160, 120
   end
   if state == "tap" then
-    input.set{ touch = true, touch_x = 160, touch_y = 120 }
+    input.set{ touch = true, touch_x = tap_x, touch_y = tap_y }
     tap_left = tap_left - 1
     if tap_left == 0 then release() end
     return

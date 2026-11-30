@@ -170,6 +170,7 @@ end)
 | `hook.after(addr, fn)` | `fn(regs, entry)` after the body; `regs.r0`/`r1` hold the result and may be changed; `entry` = registers at body entry (after all before hooks), read-only |
 | `hook.replace(addr, fn)` | `fn(regs)` instead of the body. Returns `r0[, r1]`: integer (masked to 32 bits), `true`/`false` (1/0) or `nil` (register unchanged). The function then returns to its caller like `bx lr` |
 | `regs.r0` ... `regs.r15`, `regs.sp`, `regs.lr`, `regs.pc` | read (0..0xFFFFFFFF) and write (integer) the game thread's registers; `pc` (= `r15`) is the function address and read-only. Valid only while the hook runs |
+| `hook.*(addr, fn, when)` | optional condition: `when = {r0 = .., ..., r12 = .., sp = .., lr = ..}`. The hook only runs when the registers at entry have exactly these values (for `after`: the registers the body saw). The port checks this in C without calling Lua; on a mismatch the function runs as if it had no hook |
 
 * An address that is not the start of a translated function raises a Lua
   error that names the nearest function start before it.
@@ -182,8 +183,12 @@ end)
 * Same sandbox, instruction budget (per hook call) and error handling as
   other callbacks: an error disables the mod and removes all its hooks; the
   original body runs again.
-* Hooks cost nothing measurable while no hook is registered. A hook that is
-  called very often (thousands of times per frame) slows the game down.
+* Hooks cost nothing measurable while no hook is registered. Every call
+  that reaches Lua costs time, so a hook on a function that the game calls
+  thousands of times per frame slows the game down noticeably. If you only
+  care about one caller or one argument, pass a `when` condition (e.g.
+  `{lr = <return address>, r1 = <key>}`): calls that do not match never
+  reach Lua.
 * `hook.before`/`hook.after` do not change the game's timing in
   `--deterministic` runs; `hook.replace` skips the body's work and
   therefore shifts the virtual time slightly.
@@ -215,7 +220,8 @@ Copy one into `mods/` to try it:
 * `magnifier-mouse` (uses function hooks): in investigation mode the
   magnifying glass on the top screen follows the mouse (no click needed),
   a left click on the top screen investigates, and the Windows pointer is
-  hidden over the top screen while the mode is active. Outside the mode
+  hidden over the top screen while the mode is active; `Esc` leaves the
+  mode (it taps the magnifying-glass icon for you). Outside the mode
   nothing changes. It only *reads* the magnifier position and moves it by
   generating stylus slides, exactly like a player would.
 

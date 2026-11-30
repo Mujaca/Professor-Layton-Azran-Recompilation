@@ -26,9 +26,12 @@ int arm_hook_enter(ArmCpu *c, uint32_t idx) {
         t_bypass = UINT32_MAX;
         return 0;
     }
+    f = arm_hook_flags[idx];
+    if (g_ops.wants != NULL) f &= g_ops.wants(c, idx);   /* Bedingungen beim Eintritt */
+    if (f == 0) return 0;
     arm_hook_info(idx, &addr);
-    if ((arm_hook_flags[idx] & ARM_HOOK_BEFORE) && g_ops.before != NULL) g_ops.before(c, idx, addr);
-    f = arm_hook_flags[idx];   /* neu lesen: ein Hook-Fehler kann Hooks entfernen */
+    if ((f & ARM_HOOK_BEFORE) && g_ops.before != NULL) g_ops.before(c, idx, addr);
+    f &= arm_hook_flags[idx];  /* neu lesen: ein Hook-Fehler kann Hooks entfernen */
     if (!(f & (ARM_HOOK_AFTER | ARM_HOOK_REPLACE))) return 0;
     memcpy(entry, c->r, sizeof(entry));
     if ((f & ARM_HOOK_REPLACE) && g_ops.replace != NULL && g_ops.replace(c, idx, addr)) {
@@ -41,7 +44,7 @@ int arm_hook_enter(ArmCpu *c, uint32_t idx) {
         arm_hook_call(c, idx);
         t_bypass = UINT32_MAX;
     }
-    if (!c->aborted && (arm_hook_flags[idx] & ARM_HOOK_AFTER) && g_ops.after != NULL)
+    if (!c->aborted && (f & ARM_HOOK_AFTER) && (arm_hook_flags[idx] & ARM_HOOK_AFTER) && g_ops.after != NULL)
         g_ops.after(c, idx, addr, entry);
     return 1;
 }

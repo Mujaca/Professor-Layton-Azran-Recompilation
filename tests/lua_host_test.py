@@ -252,6 +252,20 @@ HOOK_LO = r'''hook.replace(0x00100000, function(r) return 11 end)'''
 HOOK_HI = r'''hook.replace(0x00100000, function(r) return 22 end)'''
 HOOK_LOOP = r'''hook.before(0x00100000, function(r) if guest.vblank() == 2 then while true do end end end)'''
 
+# Eintrittsbedingungen (hook.*(addr, fn, when)): idx 0 laeuft je VBlank mit
+# r0 = VBlank-Index, r1 = 100, lr = 0x00100050. Nur passende Eintritte
+# erreichen Lua; sonst laeuft der Rumpf wie ohne Hook (wants = 0).
+HOOK_COND = r'''
+local F0 = 0x00100000
+log("cond-errs", (pcall(hook.after, F0, function() end, {pc = 1})),
+    (pcall(hook.after, F0, function() end, {r0 = "x"})),
+    (pcall(hook.after, F0, function() end, {r0 = -1})),
+    (pcall(hook.after, F0, function() end, {1})))
+hook.after(F0, function(r, entry) log("cond-after", entry.r0, r.r0) end, {r0 = 3, lr = 0x00100050})
+hook.replace(F0, function(r) return 55 end, {r0 = 4, r1 = 100})
+hook.before(F0, function(r) log("cond-never", r.r0) end, {r1 = 99})
+'''
+
 
 def main():
     build()
@@ -390,6 +404,20 @@ def main():
     check("Instruktionsbudget" in out and "[mod:loop] deaktiviert" in out and
           flag_seq(out, 0) == ["1", "5", "4", "0"],
           "Budget gilt im Hook; Mod aus, Flags ohne seine Hooks neu")
+
+    root = make_mods("hooks-cond", {"cond": (0, {"scripts/main.lua": HOOK_COND})})
+    rc, out = run(root, 6, hooks=True)
+    log = "\n".join(lines(out, "[mod:cond]"))
+    w0 = [ln.split("f=")[1] for ln in lines(out, "[test] wants idx=0")]
+    c0 = lines(out, "[test] call idx=0")
+    check(rc == 0 and "cond-errs false false false false" in log,
+          "hook-Bedingung: pc, Nicht-Ganzzahl, negativer Wert, Nicht-Registername = Fehler")
+    check(w0 == ["0", "0", "0", "2", "4", "0"], "hook-Bedingung: nur passende Eintritte wollen einen Hook")
+    check(lines(out, "[mod:cond] cond-after") == ["[mod:cond] cond-after 3 7"] and "cond-never" not in log,
+          "hook-Bedingung: after nur bei r0 = 3 und lr passend, before mit r1 = 99 nie")
+    check(len(c0) == 6 and "r0=00000037 r1=00000064 replaced=1" in c0[4] and
+          all("r0=00000007 r1=00000064 replaced=0" in c0[i] for i in (0, 1, 2, 3, 5)),
+          "hook-Bedingung: replace nur bei r0 = 4, sonst Rumpf")
 
     print("%d Fehler" % len(FAILS))
     return 1 if FAILS else 0

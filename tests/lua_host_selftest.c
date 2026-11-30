@@ -81,14 +81,15 @@ static void fake_set_flags(uint32_t idx, uint32_t flags) {
 /* Ablauf wie arm_hook_enter (runtime/cpu/arm_hooks.c) mit einem falschen
  * Rumpf: idx 0 setzt r0 = 7, idx 1 verdoppelt r0. */
 static void fake_call(uint32_t idx, uint32_t *r) {
-    uint32_t entry[16];
+    uint32_t entry[16], f = g_flags[idx] ? g_flags[idx] & mlua_hook_wants(idx, r) : 0;
     int replaced = 0;
-    if (g_flags[idx] & MLUA_HOOK_BEFORE) mlua_hook_before(idx, FN_ADDR[idx], r);
+    printf("[test] wants idx=%u f=%u\n", (unsigned)idx, (unsigned)f);
+    if (f & MLUA_HOOK_BEFORE) mlua_hook_before(idx, FN_ADDR[idx], r);
     memcpy(entry, r, sizeof(entry));
-    if ((g_flags[idx] & MLUA_HOOK_REPLACE) && mlua_hook_replace(idx, FN_ADDR[idx], r)) replaced = 1;
+    if ((f & MLUA_HOOK_REPLACE) && mlua_hook_replace(idx, FN_ADDR[idx], r)) replaced = 1;
     else if (idx == 0) r[0] = 7;
     else r[0] *= 2;
-    if (g_flags[idx] & MLUA_HOOK_AFTER) mlua_hook_after(idx, FN_ADDR[idx], r, entry);
+    if ((f & MLUA_HOOK_AFTER) && (g_flags[idx] & MLUA_HOOK_AFTER)) mlua_hook_after(idx, FN_ADDR[idx], r, entry);
     printf("[test] call idx=%u r0=%08X r1=%08X replaced=%d\n", (unsigned)idx, r[0], r[1], replaced);
 }
 
