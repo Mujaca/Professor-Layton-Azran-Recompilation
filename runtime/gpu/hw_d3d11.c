@@ -141,9 +141,19 @@ static int g_lcb_valid;
  * Batch-Draw, und ein Batch nimmt nur Dreiecke auf, deren Pixel sich nicht
  * mit einem frueheren Dreieck desselben Batches ueberschneiden (Abdeckung
  * je Pixel in g_cov nach den D3D11-Rasterregeln: 16.8-Festkomma,
- * Pixelmitte, Top-Left-Regel). Ueberschneidung -> Batch zeichnen,
- * neue Momentaufnahme. So liest jedes Fragment genau den Zielwert, den
- * Einzel-Draws (und der Software-Pfad) sehen wuerden. */
+ * Pixelmitte, Top-Left-Regel). So liest jedes Fragment genau den
+ * Zielwert, den Einzel-Draws (und der Software-Pfad) sehen wuerden.
+ * Schichten (Arbeitspaket 12): ein Dreieck bekommt die Schicht
+ * 1 + (hoechste Schicht der Pixel, die es abdeckt); jedes Pixel merkt sich
+ * die Schicht seines letzten Dreiecks (g_lay). pend_flush zeichnet Schicht
+ * fuer Schicht, je Schicht mit eigener Momentaufnahme ihres Rechtecks.
+ * Innerhalb einer Schicht teilen Dreiecke keine Pixel; deckt ein spaeteres
+ * Dreieck ein Pixel eines frueheren ab, liegt es in einer hoeheren Schicht.
+ * Je Pixel bleibt die Reihenfolge der Dreiecke also erhalten (Farbe, Tiefe,
+ * Stencil), und jedes Fragment liest den Stand nach allen frueheren
+ * Dreiecken an diesem Pixel - dasselbe Ergebnis wie Einzel-Draws, mit so
+ * vielen Momentaufnahmen, wie Schichten noetig sind (bisher: Batch zeichnen
+ * bei jeder Ueberschneidung). */
 #define HW_PEND_CAP 6144                 /* Vertices im CPU-Puffer */
 #define HW_VB_CAP   (HW_PEND_CAP * 16)   /* Vertices im D3D-Ringpuffer */
 static ID3D11Buffer *g_vb;
@@ -161,7 +171,14 @@ static unsigned g_begin_serial;          /* volle hw_begin_draw-Aufrufe */
 static uint16_t *g_cov;                  /* Batch-Id je Pixel */
 static int g_cov_w, g_cov_h;
 static uint16_t g_cov_id = 1;
-static int g_cov_x0, g_cov_y0, g_cov_x1 = -1, g_cov_y1 = -1;  /* Batch-Rechteck */
+static uint16_t *g_lay;                  /* Schicht je Pixel (gilt, wenn g_cov == g_cov_id) */
+#define HW_LAY_CAP (HW_PEND_CAP / 3)
+static uint16_t g_tri_lay[HW_LAY_CAP];   /* Schicht je wartendem Dreieck (ab 1) */
+static int g_lay_n;                      /* hoechste Schicht im Batch (0 = keine) */
+static int g_lay_x0[HW_LAY_CAP + 1], g_lay_y0[HW_LAY_CAP + 1];   /* Rechteck je Schicht */
+static int g_lay_x1[HW_LAY_CAP + 1], g_lay_y1[HW_LAY_CAP + 1];
+static int g_lay_cnt[HW_LAY_CAP + 2];    /* Zaehlsortierung beim Zeichnen */
+static HwVertex g_pend_sorted[HW_PEND_CAP];
 static ID3D11RasterizerState *g_rs;
 static ID3D11DepthStencilState *g_dss;
 static ID3D11BlendState *g_bs;
@@ -210,6 +227,7 @@ static uint32_t g_sh_color_len, g_sh_depth_len;
 static int g_sh_valid;
 static unsigned long long g_sync_kept, g_sync_reloads;
 static unsigned long long g_target_loads;   /* volle Gast->D3D-Ladungen */
+static unsigned long long g_tgt_clears;     /* Diagnose: Teile per Clear geladen */
 
 /* ---- Texturcache -------------------------------------------------------
  * Schluessel: Guest-Offset, Format, Breite/Hoehe und Bytezahl (die
@@ -1728,6 +1746,69 @@ static int tgt_take(const HwDrawState *st, int *found)
     return same;
 }
 
+/* Laden per Clear (Arbeitspaket 12): Das Spiel loescht seine Ziele je
+ * Halbbild per MemoryFill; beim Neuladen bestehen die Gastbytes dann aus
+ * einem einzigen Element. Statt zu dekodieren und hochzuladen (Tiefe ueber
+ * die Staging-Textur: Map(WRITE) wartete, bis die GPU deren letzte Kopie
+ * ausgefuehrt hatte, ~8 ms je Laden in der Schiesspassage) wird das Ziel auf
+ * den Wert dieses Elements geloescht. Gleich wie das Laden: jedes Pixel
+ * bekaeme denselben dekodierten Wert. Bedingungen: der ganze Puffer liegt im
+ * Gastbereich (sonst blieben Pixel beim Laden auf dem Vorgabewert), die
+ * Bytes sind periodisch mit der Elementgroesse, und der Clear-Wert wird
+ * exakt zur Ganzzahl (UNORM8: v/255; D16: z/65535; D24 als D32_FLOAT:
+ * z/2^24 exakt; D24S8: z/(2^24-1) nur, wenn float den Wert mit Abstand
+ * trifft, sonst Laden). */
+static int uniform_bytes(const unsigned char *p, uint64_t n, uint32_t bpp)
+{
+    return p != NULL && n >= bpp && n % bpp == 0u &&
+           memcmp(p, p + bpp, (size_t)(n - bpp)) == 0;
+}
+
+static int color_clear_value(const HwDrawState *st, int w, int h, float out[4])
+{
+    uint32_t bpp = fmt_bpp(st->color_format);
+    uint64_t n = (uint64_t)w * (uint64_t)h * bpp;
+    unsigned char px[4];
+    int i;
+    if (st->color_mem == NULL || n > st->color_size) return 0;
+    if (!uniform_bytes(gv(st->color_mem), n, bpp)) return 0;
+    if (st->color_format == 0u) {
+        const unsigned char *m = gv(st->color_mem);   /* Gast A,B,G,R */
+        px[0] = m[3]; px[1] = m[2]; px[2] = m[1]; px[3] = m[0];
+    } else {
+        color_decode(gv(st->color_mem), st->color_format, px);
+    }
+    for (i = 0; i < 4; i++) out[i] = (float)px[i] / 255.0f;
+    return 1;
+}
+
+static int depth_clear_value(const HwDrawState *st, int w, int h, float *z_out,
+                             unsigned char *s_out)
+{
+    uint32_t bpp = depth_bpp(st->depth_format);
+    uint64_t n = (uint64_t)w * (uint64_t)h * bpp;
+    const unsigned char *m;
+    uint32_t z, s = 0;
+    if (st->depth_mem == NULL || n > st->depth_size) return 0;
+    m = gv(st->depth_mem);
+    if (!uniform_bytes(m, n, bpp)) return 0;
+    z = (uint32_t)m[0] | ((uint32_t)m[1] << 8);
+    if (st->depth_format != 0u) z |= (uint32_t)m[2] << 16;
+    if (st->depth_format == 3u) s = m[3];
+    if (st->depth_format == 0u) {
+        *z_out = (float)z / 65535.0f;
+    } else if (st->depth_format == 3u) {
+        float f = (float)z / 16777215.0f;
+        double e = (double)f * 16777215.0 - (double)z;
+        if (e > 0.25 || e < -0.25) return 0;
+        *z_out = f;
+    } else {
+        *z_out = (float)z / 16777216.0f;      /* wie depth_from_guest */
+    }
+    *s_out = (unsigned char)s;
+    return 1;
+}
+
 static int create_targets(const HwDrawState *st) {
     D3D11_TEXTURE2D_DESC td;
     D3D11_RENDER_TARGET_VIEW_DESC rd;
@@ -1736,7 +1817,7 @@ static int create_targets(const HwDrawState *st) {
     int w = (int)st->color_width, h = (int)st->color_height;
     unsigned char *stage;
     uint32_t bpp = fmt_bpp(st->color_format);
-    int x, y, found = 0, keep;
+    int x, y, found = 0, keep, cleared = 0;
     DXGI_FORMAT dfmt = depth_dxgi(st->depth_format);
     HwDrawState sv;                 /* st mit Zweitansicht (Laden) */
     const HwDrawState *st0 = st;    /* Gastzeiger (Hauptansicht) */
@@ -1848,14 +1929,32 @@ upload:
         if (st->depth_mem)
             pub_access_l(st->depth_mem, (uint64_t)w * h * depth_bpp(st->depth_format), 0,
                          "ziel_laden");
+        {
+            float cc[4], cz;
+            unsigned char cs;
+            if (color_clear_value(st, w, h, cc)) {
+                ID3D11DeviceContext_ClearRenderTargetView(g_ctx, g_color_rtv, cc);
+                cleared |= 1;
+                g_tgt_clears++;
+            }
+            if (depth_clear_value(st, w, h, &cz, &cs)) {
+                UINT fl = D3D11_CLEAR_DEPTH;
+                if (st->depth_format == 3u) fl |= D3D11_CLEAR_STENCIL;
+                ID3D11DeviceContext_ClearDepthStencilView(g_ctx, g_dsv, fl, cz, cs);
+                cleared |= 2;
+                g_tgt_clears++;
+            }
+        }
         sv = *st;
         sv.color_mem = gv(st->color_mem);
         sv.depth_mem = gv(st->depth_mem);
         st = &sv;
         /* Gastinhalt in eine lineare RGBA8-Flaeche dekodieren (PICA-Kachelung). */
-        stage = (unsigned char *)calloc((size_t)w * h * 4u, 1);
-        if (!stage) return 0;
-        if (st->color_format == 0u && tile_fast_ok(st->color_mem, w, h, 4u, st->color_size)) {
+        stage = (cleared & 1) ? NULL : (unsigned char *)calloc((size_t)w * h * 4u, 1);
+        if (!stage && !(cleared & 1)) return 0;
+        if (cleared & 1) {
+            /* per Clear geladen */
+        } else if (st->color_format == 0u && tile_fast_ok(st->color_mem, w, h, 4u, st->color_size)) {
             /* RGBA8 (Gast A,B,G,R): Byte-Tausch wie color_decode Format 0 */
             for (y = 0; y < h; y++) {
                 uint32_t yp = (uint32_t)h - 1u - (uint32_t)y;
@@ -1886,15 +1985,19 @@ upload:
                 }
             }
         }
-        ID3D11DeviceContext_UpdateSubresource(g_ctx, (ID3D11Resource *)g_color_tex, 0, NULL,
-                                              stage, (UINT)w * 4u, 0);
-        free(stage);
-        if (FAILED(ID3D11DeviceContext_Map(g_ctx, (ID3D11Resource *)g_depth_stage, 0,
-                                           D3D11_MAP_WRITE, 0, &map))) return 0;
-        depth_from_guest(st, (unsigned char *)map.pData, map.RowPitch, w, h);
-        ID3D11DeviceContext_Unmap(g_ctx, (ID3D11Resource *)g_depth_stage, 0);
-        ID3D11DeviceContext_CopyResource(g_ctx, (ID3D11Resource *)g_depth_dsv_tex,
-                                         (ID3D11Resource *)g_depth_stage);
+        if (stage) {
+            ID3D11DeviceContext_UpdateSubresource(g_ctx, (ID3D11Resource *)g_color_tex, 0, NULL,
+                                                  stage, (UINT)w * 4u, 0);
+            free(stage);
+        }
+        if (!(cleared & 2)) {
+            if (FAILED(ID3D11DeviceContext_Map(g_ctx, (ID3D11Resource *)g_depth_stage, 0,
+                                               D3D11_MAP_WRITE, 0, &map))) return 0;
+            depth_from_guest(st, (unsigned char *)map.pData, map.RowPitch, w, h);
+            ID3D11DeviceContext_Unmap(g_ctx, (ID3D11Resource *)g_depth_stage, 0);
+            ID3D11DeviceContext_CopyResource(g_ctx, (ID3D11Resource *)g_depth_dsv_tex,
+                                             (ID3D11Resource *)g_depth_stage);
+        }
         g_target_loads++;
     }
     g_tgt_reused = keep;
@@ -2137,7 +2240,9 @@ void hw_shutdown(void) {
     if (g_lcb) { ID3D11Buffer_Release(g_lcb); g_lcb = NULL; }
     if (g_vb) { ID3D11Buffer_Release(g_vb); g_vb = NULL; }
     free(g_cov); g_cov = NULL; g_cov_w = g_cov_h = 0;
+    free(g_lay); g_lay = NULL;
     g_pend_n = 0;
+    g_lay_n = 0;
     g_batch_ok = 0;
     if (g_lut_srv) { ID3D11ShaderResourceView_Release(g_lut_srv); g_lut_srv = NULL; }
     if (g_lut_buf) { ID3D11Buffer_Release(g_lut_buf); g_lut_buf = NULL; }
@@ -3722,63 +3827,96 @@ static void pend_flush(void)
     D3D11_MAP mode = D3D11_MAP_WRITE_NO_OVERWRITE;
     UINT stride = sizeof(HwVertex), offset = 0;
     UINT n = (UINT)g_pend_n;
-    D3D11_BOX box;
-    int hires, have_box = 0;
+    const HwVertex *src = g_pend;
+    int hires, k, nl, layered;
+    UINT base;
 
+    nl = g_lay_n;
+    g_lay_n = 0;
     if (n == 0u) return;
     g_pend_n = 0;
-    if (!g_ready || g_vb == NULL) return;
+    if (!g_ready || g_vb == NULL) {
+        if (++g_cov_id == 0u) {
+            if (g_cov) memset(g_cov, 0, sizeof(uint16_t) * (size_t)g_cov_w * (size_t)g_cov_h);
+            g_cov_id = 1;
+        }
+        return;
+    }
+    /* Schichten (siehe oben): Dreiecke stabil nach Schicht sortieren;
+       danach ist g_lay_cnt[l] das Ende von Schicht l (in Dreiecken). */
+    layered = g_cov_track && nl >= 1;
+    if (layered && nl > 1) {
+        int ntri = (int)n / 3, t;
+        memset(g_lay_cnt, 0, sizeof(int) * (size_t)(nl + 2));
+        for (t = 0; t < ntri; t++) g_lay_cnt[g_tri_lay[t]]++;
+        for (k = 1; k <= nl; k++) g_lay_cnt[k] += g_lay_cnt[k - 1];
+        /* g_lay_cnt[l] = Ende von l; Schreibzeiger = Anfang = Ende von l-1 */
+        for (k = nl; k >= 1; k--) g_lay_cnt[k] = g_lay_cnt[k - 1];
+        for (t = 0; t < ntri; t++)
+            memcpy(g_pend_sorted + 3 * g_lay_cnt[g_tri_lay[t]]++, g_pend + 3 * t,
+                   sizeof(HwVertex) * 3u);
+        src = g_pend_sorted;
+    }
     if (g_vb_pos + n > (UINT)HW_VB_CAP) {
         mode = D3D11_MAP_WRITE_DISCARD;
         g_vb_pos = 0;
     }
     if (FAILED(ID3D11DeviceContext_Map(g_ctx, (ID3D11Resource *)g_vb, 0, mode, 0, &map)))
         return;
-    memcpy((HwVertex *)map.pData + g_vb_pos, g_pend, sizeof(HwVertex) * (size_t)n);
+    memcpy((HwVertex *)map.pData + g_vb_pos, src, sizeof(HwVertex) * (size_t)n);
     ID3D11DeviceContext_Unmap(g_ctx, (ID3D11Resource *)g_vb, 0);
     ID3D11DeviceContext_IASetVertexBuffers(g_ctx, 0, 1, &g_vb, &stride, &offset);
     ID3D11DeviceContext_IASetPrimitiveTopology(g_ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     hires = hr_active();
-    if (hires) hr_bind(0);
-    /* Momentaufnahme nur des Rechtecks, das der Batch abdeckt (der Shader
-       liest tshadow ausschliesslich an der eigenen Pixelposition). */
-    if (g_cov_track && g_color_shadow && g_color_tex && g_cov_x1 >= g_cov_x0 &&
-        g_cov_y1 >= g_cov_y0) {
-        box.left = (UINT)g_cov_x0; box.right = (UINT)g_cov_x1 + 1u;
-        box.top = (UINT)g_cov_y0; box.bottom = (UINT)g_cov_y1 + 1u;
-        box.front = 0; box.back = 1;
-        have_box = 1;
-        ID3D11DeviceContext_CopySubresourceRegion(g_ctx, (ID3D11Resource *)g_color_shadow,
-                                                  0, box.left, box.top, 0,
-                                                  (ID3D11Resource *)g_color_tex, 0, &box);
-    }
-    g_cov_x0 = g_cov_y0 = 0x7FFFFFFF;
-    g_cov_x1 = g_cov_y1 = -1;
-    ID3D11DeviceContext_Draw(g_ctx, n, g_vb_pos);
-    /* M17: derselbe Batch in interner Aufloesung (nur Anzeige). Die
-       Ueberschneidungspruefung laeuft nativ; die Momentaufnahme des
-       skalierten Rechtecks folgt denselben Batch-Grenzen. */
-    if (hires) {
-        UINT s = (UINT)g_scale;
-        int filt = filt_active();
-        hr_bind(1);
-        if (have_box) {
-            box.left *= s; box.right *= s; box.top *= s; box.bottom *= s;
-            ID3D11DeviceContext_CopySubresourceRegion(g_ctx, (ID3D11Resource *)g_hr_shadow,
-                                                      0, box.left, box.top, 0,
-                                                      (ID3D11Resource *)g_cur_surf->ctex, 0, &box);
-        }
+    base = g_vb_pos;
+    if (!layered) nl = 1;
+    /* Erst alle Schichten nativ, dann (M17) alle in interner Aufloesung:
+       die beiden Ziele sind unabhaengig, je Ziel bleibt die Reihenfolge.
+       Die Ueberschneidungspruefung laeuft nativ; die Momentaufnahme des
+       skalierten Rechtecks folgt denselben Schichten. */
+    for (k = 0; k < (hires ? 2 : 1); k++) {
+        UINT sc = (k == 1) ? (UINT)g_scale : 1u;
+        int filt = (k == 1) && filt_active();
+        int l;
+        if (hires) hr_bind(k);
         if (filt) filt_bind(1);
-        ID3D11DeviceContext_Draw(g_ctx, n, g_vb_pos);
+        for (l = 1; l <= nl; l++) {
+            UINT v0 = 0, vn = n;
+            if (layered && nl > 1) {
+                /* nach der Sortierung: g_lay_cnt[l] = Ende von Schicht l */
+                v0 = 3u * (UINT)(l == 1 ? 0 : g_lay_cnt[l - 1]);
+                vn = 3u * (UINT)g_lay_cnt[l] - v0;
+            }
+            if (vn == 0u) continue;
+            /* Momentaufnahme nur des Rechtecks der Schicht (der Shader
+               liest tshadow ausschliesslich an der eigenen Pixelposition). */
+            if (layered && g_lay_x1[l] >= g_lay_x0[l] && g_lay_y1[l] >= g_lay_y0[l]) {
+                ID3D11Texture2D *sh = (k == 1) ? g_hr_shadow : g_color_shadow;
+                ID3D11Texture2D *rt = (k == 1) ? g_cur_surf->ctex : g_color_tex;
+                if (sh && rt) {
+                    D3D11_BOX box;
+                    box.left = (UINT)g_lay_x0[l] * sc;
+                    box.right = ((UINT)g_lay_x1[l] + 1u) * sc;
+                    box.top = (UINT)g_lay_y0[l] * sc;
+                    box.bottom = ((UINT)g_lay_y1[l] + 1u) * sc;
+                    box.front = 0; box.back = 1;
+                    ID3D11DeviceContext_CopySubresourceRegion(g_ctx, (ID3D11Resource *)sh,
+                                                              0, box.left, box.top, 0,
+                                                              (ID3D11Resource *)rt, 0, &box);
+                }
+            }
+            ID3D11DeviceContext_Draw(g_ctx, vn, base + v0);
+            if (k == 0) g_batches++;
+        }
         if (filt) filt_bind(0);
     }
     g_vb_pos += n;
-    g_batches++;
     /* Befehle frueh an die GPU uebergeben: sonst sammelt der Treiber die
        Draws der ganzen Kommandoliste und die GPU beginnt erst beim Map des
        Rueckschreibens (hw_flush_to_guest wartete dann die volle GPU-Zeit
        der Liste ab). Reine Uebergabe, keine Aenderung der Ergebnisse. */
-    if (++g_submit_cnt >= HW_SUBMIT_BATCHES) {
+    g_submit_cnt += (unsigned)nl;
+    if (g_submit_cnt >= HW_SUBMIT_BATCHES) {
         g_submit_cnt = 0;
         ID3D11DeviceContext_Flush(g_ctx);
         g_submits++;
@@ -3883,47 +4021,72 @@ static int cov_row_span(const CovTri *c, int py, int *lo_out, int *hi_out)
     return 1;
 }
 
-/* Markiert die Pixel eines Dreiecks im aktuellen Batch. Rueckgabe 1, wenn
- * ein Pixel schon von einem frueheren Dreieck dieses Batches belegt ist.
- * Je Zeile wird nur die abgedeckte Spanne besucht (cov_row_span). */
-static int cov_mark(const HwVertex *t)
+/* Schicht eines neuen Dreiecks im aktuellen Batch (siehe "Schichten"):
+ * 1 + hoechste Schicht der abgedeckten Pixel; die Pixel uebernehmen sie,
+ * das Rechteck der Schicht waechst mit. Rueckgabe 0: das Dreieck deckt kein
+ * Pixel ab. Je Zeile wird nur die abgedeckte Spanne besucht (cov_row_span). */
+static int cov_layer(const HwVertex *t)
 {
     const HwDrawState *st = &g_state;
     CovTri c;
-    int px, py, hit = 0;
+    int px, py, m = 0;
 
-    if (g_cov == NULL || g_cov_w != g_target_w || g_cov_h != g_target_h) {
+    if (g_cov == NULL || g_lay == NULL || g_cov_w != g_target_w || g_cov_h != g_target_h) {
         free(g_cov);
+        free(g_lay);
         g_cov_w = g_target_w;
         g_cov_h = g_target_h;
         g_cov = (uint16_t *)calloc((size_t)g_cov_w * (size_t)g_cov_h, sizeof(uint16_t));
+        g_lay = (uint16_t *)calloc((size_t)g_cov_w * (size_t)g_cov_h, sizeof(uint16_t));
         g_cov_id = 1;
-        if (g_cov == NULL) {
-            /* Ohne Abdeckungsfeld: jedes Dreieck einzeln, volle Kopie. */
+        if (g_cov == NULL || g_lay == NULL) {
+            /* Ohne Abdeckungsfeld: jedes Dreieck eine eigene Schicht ueber
+               das ganze Ziel (Reihenfolge wie Einzel-Draws). */
+            free(g_cov);
+            free(g_lay);
+            g_cov = NULL;
+            g_lay = NULL;
             g_cov_w = g_cov_h = 0;
-            g_cov_x0 = 0; g_cov_y0 = 0;
-            g_cov_x1 = g_target_w - 1; g_cov_y1 = g_target_h - 1;
-            return 1;
+            m = g_lay_n + 1;
+            g_lay_x0[m] = 0; g_lay_y0[m] = 0;
+            g_lay_x1[m] = g_target_w - 1; g_lay_y1[m] = g_target_h - 1;
+            g_lay_n = m;
+            return m;
         }
     }
     if (!cov_setup(&c, t, st->viewport_half_w, st->viewport_half_h,
                    st->viewport_corner_x, st->viewport_corner_y,
                    g_cov_w, g_cov_h))
         return 0;
-    if (c.x0 < g_cov_x0) g_cov_x0 = c.x0;
-    if (c.y0 < g_cov_y0) g_cov_y0 = c.y0;
-    if (c.x1 > g_cov_x1) g_cov_x1 = c.x1;
-    if (c.y1 > g_cov_y1) g_cov_y1 = c.y1;
     for (py = c.y0; py <= c.y1; py++) {
-        uint16_t *row = g_cov + (size_t)py * (size_t)g_cov_w;
+        const uint16_t *id = g_cov + (size_t)py * (size_t)g_cov_w;
+        const uint16_t *ly = g_lay + (size_t)py * (size_t)g_cov_w;
+        int lo, hi;
+        if (!cov_row_span(&c, py, &lo, &hi)) continue;
+        for (px = lo; px <= hi; px++)
+            if (id[px] == g_cov_id && ly[px] > m) m = ly[px];
+    }
+    m++;
+    for (py = c.y0; py <= c.y1; py++) {
+        uint16_t *id = g_cov + (size_t)py * (size_t)g_cov_w;
+        uint16_t *ly = g_lay + (size_t)py * (size_t)g_cov_w;
         int lo, hi;
         if (!cov_row_span(&c, py, &lo, &hi)) continue;
         for (px = lo; px <= hi; px++) {
-            hit |= (row[px] == g_cov_id);
-            row[px] = g_cov_id;
+            id[px] = g_cov_id;
+            ly[px] = (uint16_t)m;
         }
     }
-    return hit;
+    if (m > g_lay_n) {
+        g_lay_x0[m] = g_lay_y0[m] = 0x7FFFFFFF;
+        g_lay_x1[m] = g_lay_y1[m] = -1;
+        g_lay_n = m;
+    }
+    if (c.x0 < g_lay_x0[m]) g_lay_x0[m] = c.x0;
+    if (c.y0 < g_lay_y0[m]) g_lay_y0[m] = c.y0;
+    if (c.x1 > g_lay_x1[m]) g_lay_x1[m] = c.x1;
+    if (c.y1 > g_lay_y1[m]) g_lay_y1[m] = c.y1;
+    return m;
 }
 
 /* Testzugang (tests/hw_selftest.c): Abdeckung eines Dreiecks als Maske. */
@@ -4218,16 +4381,24 @@ static int hw_triangles_impl(const HwVertex *v, int n) {
         }
     }
     if (g_cov_track) {
-        /* Dreieck fuer Dreieck: bei Ueberschneidung mit dem laufenden
-           Batch erst zeichnen (neue Momentaufnahme), dann anhaengen. */
+        /* Dreieck fuer Dreieck: Schicht bestimmen (siehe "Schichten") und
+           anhaengen; pend_flush zeichnet je Schicht. Ein Dreieck ohne Pixel
+           kommt in Schicht 1 (ohne Rechteck: veraendert nichts). */
         for (i = 0; i + 3 <= n; i += 3) {
+            int l;
             if (g_pend_n + 3 > HW_PEND_CAP) pend_flush();
             g_dg_trk++;
-            if (cov_mark(v + i)) {
-                g_dg_ovl++;
-                pend_flush();
-                cov_mark(v + i);
+            l = cov_layer(v + i);
+            if (l == 0) {
+                l = 1;
+                if (g_lay_n == 0) {
+                    g_lay_x0[1] = g_lay_y0[1] = 0x7FFFFFFF;
+                    g_lay_x1[1] = g_lay_y1[1] = -1;
+                    g_lay_n = 1;
+                }
             }
+            if (l > 1) g_dg_ovl++;
+            g_tri_lay[g_pend_n / 3] = (uint16_t)l;
             memcpy(g_pend + g_pend_n, v + i, sizeof(HwVertex) * 3u);
             g_pend_n += 3;
         }
@@ -5389,14 +5560,14 @@ static void hw_list_begin_l(void) {
             fflush(stdout);
             printf("[hwtime] listen=%llu draws=%llu batches=%llu flushes=%llu flush_ms=%llu "
                    "(warten %llu) begin_ms=%llu tri_ms=%llu hash_ms=%llu ovl=%llu/%llu "
-                   "sperre_ms=%llu ziel_laden=%llu/%llums behalten=%llu\n",
+                   "sperre_ms=%llu ziel_laden=%llu/%llums behalten=%llu geloescht=%llu\n",
                    g_dg_lists - l0, g_draws - d0, g_batches - b0, g_flushes - f0,
                    (g_dg_flush_us - fl0) / 1000ull, (g_dg_wait_us - wt0) / 1000ull,
                    (g_dg_begin_us - bg0) / 1000ull, (g_dg_tri_us - tr0) / 1000ull,
                    (g_dg_hash_us - hs0) / 1000ull, g_dg_ovl - ov0, g_dg_trk - tk0,
                    ((unsigned long long)g_lock_wait_us - lw0) / 1000ull,
-                   g_dg_loads, g_dg_load_us / 1000ull, g_tgt_kept);
-            g_dg_loads = 0; g_dg_load_us = 0; g_tgt_kept = 0;
+                   g_dg_loads, g_dg_load_us / 1000ull, g_tgt_kept, g_tgt_clears);
+            g_dg_loads = 0; g_dg_load_us = 0; g_tgt_kept = 0; g_tgt_clears = 0;
             lw0 = (unsigned long long)g_lock_wait_us;
             fflush(stdout);
             l0 = g_dg_lists; d0 = g_draws; f0 = g_flushes; fl0 = g_dg_flush_us;

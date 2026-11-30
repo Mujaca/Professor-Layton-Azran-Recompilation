@@ -225,6 +225,26 @@ Ab M4 sind Bildvergleiche zulässig, vorher nicht.
     Lua, RomFS-Mods mit laengeren Texten/neuen Archiv-Eintraegen,
     Laufzeit mit `-O2` bzw. schnellerer Shader-Interpreter (Rest aus 8),
     `LaytonBuilder.exe` signieren; dazu die offenen Punkte aus 4.
+12. **GPU-Arbeit in Alpha-Ueberlagerungen senken** (vom Nutzer gewaehlt
+    2026-11-30, Folge aus Arbeitspaket 8/10): Schiesspassage der
+    Bostonius-Verfolgung (neue Szene `bostonius`) bei Skala 3 ~21 Gast-fps:
+    je Gast-Frame 1000-1500 D3D-Batches, weil jedes ueberdeckende Dreieck mit
+    Shader-Blending einen eigenen Batch samt Momentaufnahme erzwang; dazu
+    wartete das Laden jedes (per MemoryFill geloeschten) Ziels per
+    Map(WRITE) auf die GPU.
+    Stand 2026-12-01 (Branch alpha-batch, nicht in master): umgesetzt.
+    Dreiecke in Schichten statt Batch je Ueberdeckung (je Pixel gleiche
+    Reihenfolge, exakt), gleichfoermig gefuellte Ziele per Clear statt
+    Upload, Present gibt `hw_lock` frei, solange es warten muesste.
+    Festfunktions-Blending ist fuer SrcA/1-SrcA nicht bitgleich moeglich
+    (verworfen, Begruendung docs/GAME_NOTES.md). Echtzeit Passage
+    (g9100-10600) Gast-fps Mittel (Minimum je 5 s) master/Branch: Skala 1
+    25,9 (18,2) / 29,9 (29,8), Skala 3 20,7 (13,6) / 29,8 (28,7).
+    Native Bilder bitgleich zu master (froenborg, raetsel1 je Skala 1 und 3,
+    Software-Renderer, Raetsel-Lauf 150/150, bostonius Skala 1 und 3);
+    hd-Bilder bei Skala 3 an 10-16 Kantenpixeln je Bild anders (nur Anzeige).
+    Rest: Ruecklesen `textur` (Figurentextur reicht in einen verzoegerten
+    DisplayTransfer), docs/GAME_NOTES.md "Alpha-Ueberlagerungen".
 
 ## Frontier-Verlauf
 

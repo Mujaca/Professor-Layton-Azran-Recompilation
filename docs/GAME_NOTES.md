@@ -780,6 +780,100 @@ gemessen, die GPU-Phase kann gewechselt haben).
   langsamer GPU kann hier noch gewartet werden. Titel/Menue: weiter
   TextureCopy/DMA und der Schattenvergleich (nicht Teil dieses Schritts).
 
+## Alpha-Ueberlagerungen: Schichten statt Batch je Ueberdeckung (Arbeitspaket 12, 2026-11-30, Branch alpha-batch)
+
+**Befund** (Szene `bostonius`, Schiesspassage "Shoot the odd one out!" ab
+~g9100, Diagnose-Build mit Zaehlern je Blendmodus, deterministisch Skala 3):
+* ~1000-1500 D3D-Batches je Gast-Frame, ~95 % davon durch Ueberdeckung
+  (Grund `ovl`): Shader-Blending braucht vor jedem Batch eine Momentaufnahme
+  des Ziels, ein Dreieck, das ein frueheres desselben Batches ueberdeckt,
+  erzwang Draw + Kopie (bei Skala > 1 doppelt). Die GPU arbeitet diese Kette
+  seriell ab und laeuft der CPU davon (GX-Worker ~58 MZyklen = ~15 ms CPU je
+  Frame, aber 33-65 ms belegt).
+* Blendmodi der ueberdeckenden Dreiecke (je 5 s): ~85 % RGB und Alpha
+  Add SrcA/1-SrcA, ~10 % RGB One/Zero mit Alpha SrcA/1-SrcA, Rest RGB
+  SrcA/One bzw. RevSubtract SrcA/One (Alpha immer SrcA/1-SrcA) und Alpha
+  Max SrcA/DstA. Festfunktions-Blending ist **nicht** bitgleich machbar:
+  die PICA schneidet ab (floor((s*sf + d*df)/255)), D3D rundet; ein
+  Ausgleich ueber einen negativen Quellterm scheitert, weil D3D die
+  Shaderausgabe bei UNORM-Zielen vor dem Blending auf [0,1] klemmt. Exakt
+  ginge es nur bei Zielfaktor Zero/One (Quellterm floor(p/255) im Shader),
+  das deckt hier aber nur RGB, nie Alpha ab - verworfen.
+* Schichten-Simulation (gleiche Zaehler): statt ~98 000-134 000
+  Ueberdeckungs-Batches je 5 s nur ~36 500-58 400 Schichten (2,3-3,4x
+  weniger).
+* Jedes Laden eines Ziels (~340-500 je 5 s) fand gleichfoermig gefuellte
+  Gastbytes vor (MemoryFill je Halbbild; Tiefe z = Maximum), Map(WRITE) der
+  Tiefen-Staging-Textur wartete dabei auf die GPU (~8 ms je Laden).
+
+**Umsetzung** (runtime/gpu/hw_d3d11.c):
+* Schichten (Kommentar "Schichten" vor `HW_PEND_CAP`): Dreieck bekommt
+  Schicht 1 + hoechste Schicht seiner Pixel; `pend_flush` sortiert stabil
+  nach Schicht und zeichnet je Schicht mit Momentaufnahme nur ihres
+  Rechtecks (erst alle Schichten nativ, dann alle intern). Je Pixel bleibt
+  die Dreiecksreihenfolge erhalten, also dasselbe Ergebnis wie Einzel-Draws
+  (Farbe, Tiefe, Stencil). Selbsttest Szene Y (48 ueberlappende
+  Alpha-Rechtecke, Toleranz 0, 14 statt 96 Draws).
+* Laden per Clear (`color_clear_value`/`depth_clear_value`): sind die
+  Gastbytes periodisch mit der Elementgroesse und der Clear-Wert exakt
+  (UNORM8, D16, D24 als D32_FLOAT; D24S8 nur mit Abstand), wird das Ziel
+  geloescht statt dekodiert/hochgeladen - kein Map auf die Staging-Textur.
+  Selbsttest Szene Z (D24S8 + Stencil, Toleranz 0). `[hwtime] geloescht`.
+* hw_present.c: Present ohne Warten (`DXGI_PRESENT_DO_NOT_WAIT`), dazwischen
+  `hw_lock` frei; vorher hielt ein blockierendes Present (bis 138-209 ms am
+  Stueck gemessen) den GX-Worker an.
+
+**Nicht umgesetzt:** eigene Upload-Staging fuer die Tiefe (durch Clear
+ueberfluessig, alle Ladungen der Passage sind Fuellungen); Ruecklesen unter
+freigegebener Sperre (Entscheidungen von VEH/`hw_guest_access` muessen unter
+`hw_lock` bleiben, die Wartestelle liegt mitten in `pub_resolve`).
+**Restliche Wartestelle:** `[rbtrace] textur` ~14/s, 90-730 ms je 5 s bei
+Skala 3: die 512x1024-RGBA8-Textur `0x1F112280` (Figurenziel samt
+Bildschirmziel) reicht mit ihren letzten Kachelzeilen in den Framebuffer
+`0x1F300000`, den ein verzoegerter DisplayTransfer (kind 1) beschreibt;
+dafuer gibt es keinen GPU-Weg (bisher kam das Warten statt dessen im
+Tiefen-Map an). Moeglicher Folgeschritt: Transfer-Ausgabe im OvPS aus einer
+GPU-Kopie der Quelle rechnen.
+
+**Messung** (RTX 5070 Ti, Echtzeit `--realtime`, `HLE_GXSTAT`, Passage
+g9100-10600, je 1 Lauf; GX = belegte Zeit des GX-Workers je Gast-Frame,
+`sperre_ms` = Wartezeit auf `hw_lock` aller Threads je 5 s, `rueck_ms` =
+Warten beim Ruecklesen je 5 s, `[present] max_ms` = laengste gehaltene
+Ausgabe in der Passage):
+
+| Stand | Skala | Gast-fps (min je 5 s) | GX ms/Frame | sperre_ms | rueck_ms | present max_ms | GPU-Last |
+|---|---|---|---|---|---|---|---|
+| master | 1 | 25,9 (18,2) | 24,5 | 297 | 0 | 4 | 43 % |
+| Schichten + Clear | 1 | 29,3 (27,4) | 17,0 | 48 | 10 | 40 | 27 % |
+| + Present ohne Sperre (Commit) | 1 | 29,9 (29,8) | 15,3 | 32 | 6 | 0 | - |
+| master | 3 | 20,7 (13,6) | 34,3 | 1146 | 0 | 0 | 69 % |
+| Schichten + Clear | 3 | 28,9 (26,9) | 19,3 | 310 | 410 | 138 | 51 % |
+| + Present ohne Sperre (Commit) | 3 | 29,8 (28,7) | 16,5 | 71 | 207 | 0 | - |
+
+Spiel begrenzt auf 30. master wartete statt beim Ruecklesen im Map der
+Tiefen-Staging-Textur (in `rueck_ms` nicht enthalten, Diagnose-Build ~15 ms
+je Frame bei Skala 3). GPU-Last = nvidia-smi, Mittel der letzten 100 s des
+Laufs. Kein fremder port.exe waehrend der Laeufe. Je ein Lauf: der
+Unterschied der letzten beiden Zeilen liegt im Rahmen der Streuung; das
+Present-Warten tritt selten auf (einzelne 5-s-Fenster).
+
+**Bitgleich zu master (0a44016)**, deterministisch, alle Bilder
+`--every 50` (bostonius `--every 100 --every-from 3000 --target 10600`):
+| Szene | Skala 1 | Skala 3 | Software |
+|---|---|---|---|
+| froenborg | 89/89 (+ hd 89/89) | 89/89 (hd 84/89) | 89/89 |
+| raetsel1 | 89/89 (+ hd 89/89) | 89/89 (hd 84/89) | - |
+| fixture-raetsel1 `--target 7500` | 150/150 | - | - |
+| bostonius | 77/77 (+ hd 77/77) | 77/77 (hd 21/77) | - |
+
+Native Bilder (seq + Endbild) ueberall gleich. Die hd-Bilder (interne
+Aufloesung, nur Anzeige) weichen bei Skala 3 an 10-16 einzelnen Pixeln von
+1,7 Mio. ab: die Ueberdeckung wird nativ geprueft, zwei Dreiecke derselben
+Schicht koennen sich in interner Aufloesung an der gemeinsamen Kante ein
+Pixel teilen und lesen dort dieselbe Momentaufnahme (wie bisher innerhalb
+eines Batches, nur fallen die Grenzen jetzt anders). Selbsttests Y/Z
+(Toleranz 0) auf GPU und WARP gruen.
+
 ## Daily Puzzle / SpotPass-Download (2026-11-27, Branch boss-service, in master a2984da)
 
 Weg: Titel -> Bonuses (Slot waehlen) -> Daily Puzzle -> Begruessung
