@@ -48,7 +48,7 @@ Azahar-Referenz (`reports/azahar_trace.txt`) und meldet:
 
 Ab M4 sind Bildvergleiche zulässig, vorher nicht.
 
-## Stand und nächste Arbeitspakete (Stand 2026-11-30, master 058b985)
+## Stand und nächste Arbeitspakete (Stand 2026-11-30, master 7d908ef)
 
 | # | Stand | Beleg |
 |---|---|---|
@@ -188,7 +188,7 @@ Ab M4 sind Bildvergleiche zulässig, vorher nicht.
     ~1 ms bevor ihr Ergebnis im Gastspeicher steht (Korrektheit). Native
     Bilder muessen bitgleich zu master bleiben; Wartezeit (`rueck_ms`) und
     Gast-fps vorher/nachher messen. Zielwerte legt der Mensch fest.
-    Stand 2026-11-30 (Branch readback, nicht in master): umgesetzt.
+    Stand 2026-11-30 (in master, Merge 7d908ef, Review-Fixes a180e63): umgesetzt.
     Listenende und P3D veroeffentlichen nur (GPU-Kopie in Staging,
     Seitenschutz auf den Gastbytes), gelesen wird beim ersten Zugriff
     (gemeldete Verbraucher oder Zugriffsverletzung, Vorbild Azahars
