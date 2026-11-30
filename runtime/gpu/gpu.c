@@ -2720,6 +2720,26 @@ static void p_clip_lerp(float f, const PicaVertex *a, const PicaVertex *b, PicaV
         o->view[k] = a->view[k] * f + b->view[k] * (1.0f - f);
 }
 
+/* Schnellweg vor den sieben Clip-Ebenen (Arbeitspaket 8): Liegen alle drei
+ * Ecken deutlich innerhalb aller Ebenen, gibt jede p_clip_edge-Runde ihre
+ * Eingabe unveraendert und in gleicher Reihenfolge zurueck (jede Ecke
+ * "innen", Vorgaenger "innen" -> nur out[m++] = *v). Der Test verlangt einen
+ * relativen Abstand von 1e-5 zur Ebene, damit Rundungsunterschiede gegen
+ * p_dot4 (FMA-Kontraktion) die Entscheidung nie kippen; Ecken nahe einer
+ * Ebene und NaN laufen wie bisher durch p_clip_edge. */
+static int p_clip_trivial_inside(const PicaVertex *v)
+{
+    int k;
+    for (k = 0; k < 3; k++) {
+        float x = v[k].pos[0], y = v[k].pos[1], z = v[k].pos[2], w = v[k].pos[3];
+        float m = 1e-5f * (fabsf(x) + fabsf(y) + fabsf(z) + fabsf(w)) + 1e-6f;
+        if (!(w - x > m && w + x > m && w - y > m && w + y > m &&
+              -z > m && z + w > m && w > m))
+            return 0;
+    }
+    return 1;
+}
+
 /* Sutherland-Hodgman gegen eine Ebene; inside = dot(pos+bias, coeff) >= -eps. */
 static int p_clip_edge(const PicaVertex *in, int n, PicaVertex *out,
                        const float coeff[4], const float bias[4])
@@ -3584,7 +3604,7 @@ static void p_raster_tri(ArmCpu *c, const PicaVertex *a, const PicaVertex *b,
     p_flip_quat_if_opposite(buf_a[1].quat, buf_a[0].quat);
     p_flip_quat_if_opposite(buf_a[2].quat, buf_a[0].quat);
 
-    for (i = 0; i < 7; i++) {
+    for (i = p_clip_trivial_inside(buf_a) ? 7 : 0; i < 7; i++) {
         int m = p_clip_edge(in, n, out, coeff[i], bias[i]);
         PicaVertex *t = in; in = out; out = t;
         n = m;
@@ -4423,6 +4443,16 @@ static uint32_t g_vd_map_slot[0x10000];
 static uint32_t g_vd_draw;
 /* Diagnose (HLE_GTIME): Positionen gesamt, gerechnete Vertices, parallel. */
 static unsigned long long g_vd_pos_n, g_vd_run_n, g_vd_par_n;
+static unsigned long long g_vd_join_us, g_vd_vs_us, g_vd_jobs;   /* Diagnose */
+static int g_vd_diag = -1;
+static unsigned long long p_diag_now_us(void)
+{
+    static LARGE_INTEGER f;
+    LARGE_INTEGER t;
+    if (f.QuadPart == 0) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t);
+    return (unsigned long long)(t.QuadPart * 1000000 / f.QuadPart);
+}
 static int g_vs_par_enabled = 1;    /* Selbsttest: seriell gegen parallel */
 
 static void p_vs_batch(const struct PicaVsJob *j, unsigned a, unsigned b)
@@ -4467,10 +4497,14 @@ static void p_vs_run_all(const struct PicaVsJob *j, unsigned n)
         unsigned a = (unsigned)nw * seg;
         if (a < n) p_vs_batch(j, a, n);
     }
-    for (idx = 0; idx < nw; idx++) {
-        if ((unsigned)idx * seg >= n) break;
-        WaitForSingleObject(g_rw[idx].done, INFINITE);
-        g_rw[idx].vs_job = NULL;
+    {
+        unsigned long long tj = g_vd_diag > 0 ? p_diag_now_us() : 0ull;
+        for (idx = 0; idx < nw; idx++) {
+            if ((unsigned)idx * seg >= n) break;
+            WaitForSingleObject(g_rw[idx].done, INFINITE);
+            g_rw[idx].vs_job = NULL;
+        }
+        if (tj) { g_vd_join_us += p_diag_now_us() - tj; g_vd_jobs++; }
     }
 }
 
@@ -4534,7 +4568,12 @@ static int p_vs_shade_draw(ArmCpu *c, int indexed, uint32_t nv, uint32_t voff)
     job.map = ((uint64_t)p_regs[0x2BC] << 32) | p_regs[0x2BB];
     job.outmask = p_regs[0x2BD] & 0xFFFFu;
     job.round = fegetround();
-    p_vs_run_all(&job, nu);
+    if (g_vd_diag < 0) { const char *e = getenv("HLE_GTIME"); g_vd_diag = (e && *e && *e != '0'); }
+    {
+        unsigned long long tv = g_vd_diag > 0 ? p_diag_now_us() : 0ull;
+        p_vs_run_all(&job, nu);
+        if (tv) g_vd_vs_us += p_diag_now_us() - tv;
+    }
     g_vd_pos_n += nv;
     g_vd_run_n += nu;
     return 1;
@@ -4604,9 +4643,11 @@ static int p_draw_arrays(ArmCpu *c, int indexed)
 
         if (vlog < 0) { const char *e = getenv("HLE_GTIME"); vlog = (e && *e && *e != '0'); }
         if (vlog && (draws % 20000u) == 0u) {
-            printf("[vshade] draws=%u positionen=%llu gerechnet=%llu (%.1f%%) parallel=%llu\n",
+            printf("[vshade] draws=%u positionen=%llu gerechnet=%llu (%.1f%%) parallel=%llu "
+                   "vs_ms=%llu warten_ms=%llu jobs=%llu\n",
                    draws, g_vd_pos_n, g_vd_run_n,
-                   100.0 * (double)g_vd_run_n / (double)(g_vd_pos_n + 1ull), g_vd_par_n);
+                   100.0 * (double)g_vd_run_n / (double)(g_vd_pos_n + 1ull), g_vd_par_n,
+                   g_vd_vs_us / 1000ull, g_vd_join_us / 1000ull, g_vd_jobs);
         }
 
         for (i = 0; i < nv; i++) {
