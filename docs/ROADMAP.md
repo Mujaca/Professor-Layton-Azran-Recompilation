@@ -179,6 +179,21 @@ Ab M4 sind Bildvergleiche zulässig, vorher nicht.
    "Texturfilter". Sichttest Nutzer 2026-11-27: gemergt, Standard bleibt
    `none`; xbrz glaettet Pixelgrafik gut, wirkt auf der (schon geglaetteten)
    Schrift unruhig.
+10. **Ruecklesen ohne synchrones Warten und P3D-Zeitpunkt** (vom Nutzer
+    aufgenommen 2026-11-30, Folge aus Arbeitspaket 8): Der GX-Worker liest
+    nach jeder Kommandoliste synchron von der GPU zurueck (Map wartet) -
+    ~16 % Wartezeit im Normalbetrieb, Einbrueche bei Wechseln der
+    GPU-Leistungsstufe. Ruecklesen nur, wenn Gast oder CPU-Pfad die Bytes
+    brauchen, bzw. asynchron. Dazu: der P3D-Interrupt einer Liste kommt
+    ~1 ms bevor ihr Ergebnis im Gastspeicher steht (Korrektheit). Native
+    Bilder muessen bitgleich zu master bleiben; Wartezeit (`rueck_ms`) und
+    Gast-fps vorher/nachher messen. Zielwerte legt der Mensch fest.
+    Stand 2026-11-30: begonnen, Branch readback.
+11. **Weitere offene Themen** (Sammelliste 2026-11-30, nicht begonnen):
+    scharfe Schrift per Texturersatz (Mod-Stufe, siehe 5), `draw.*` fuer
+    Lua, RomFS-Mods mit laengeren Texten/neuen Archiv-Eintraegen,
+    Laufzeit mit `-O2` bzw. schnellerer Shader-Interpreter (Rest aus 8),
+    `LaytonBuilder.exe` signieren; dazu die offenen Punkte aus 4.
 
 ## Frontier-Verlauf
 
