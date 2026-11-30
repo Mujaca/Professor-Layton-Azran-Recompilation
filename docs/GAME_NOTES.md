@@ -548,7 +548,10 @@ Compilers (zig cc nativ: 147 vfmadd in gpu.c).
   ~34-36 ms, Skala 3: ~37,6 ms - also knapp nach dem zweiten VBlank
   (33,3 ms), das Bild kommt erst am dritten: 20 statt 30 Gast-fps. Die
   Rate springt deshalb zwischen 20 und 30 (Skala 1 schwankte zwischen
-  21 und 26 Gast-fps je Lauf).
+  21 und 26 Gast-fps je Lauf). Diese Trace-Laeufe hatten zeitweise
+  Fremdlast (zweiter port.exe); ohne sie liegt master knapp unter der
+  Schwelle (Echtzeit-Tabelle unten) - der Einbruch haengt also am
+  fehlenden Abstand.
 * GPU-Auslastung im Dialog (nvidia-smi) nur 36-42 % (Skala 3). Gast-CPU
   kaum beteiligt (Hauptthread 89 % im Arbiter, Render-Thread wartet).
 * Profil GX-Worker (Sampler mit Modulzuordnung, Skala 3, master): aktiv
@@ -584,6 +587,43 @@ Ergebnis deterministisch (Dialog, GX-Befehlszeit je Gast-Frame): Skala 1
 Aufloesung kostet damit noch ~1 ms je Gast-Frame; die Grundlast (~27 ms
 Vertex-Shading, Clipping, Ueberlappungspruefung, D3D-Aufrufe, Laden und
 Rueckschreiben der Ziele) liegt knapp unter der 33-ms-Schwelle.
+
+Echtzeit (Stand a4c6594 gegen master e0d2bc6, `--realtime`, Gast-fps aus den
+`[port]`-Zeilen je 300 Host-Frames, Fenster Standardgroesse, kein zweiter
+port.exe; je 1-2 Laeufe, Spiel begrenzt den Dialog auf 30, Titel/Menue auf
+60; "Story" = Rueckblick-Bildschirme g3100-4300, wechselt zwischen 60 und 30):
+
+| Szene | Skala | master | perf |
+|---|---|---|---|
+| Titel g1800-2450 | 1 / 2 / 3 | 59,8 / 59,7 / 59,8 | 59,8 / 59,8 / 59,8 |
+| Slot-Menue g2400-2760 | 1 / 2 / 3 | 59,6-59,8 / 59,7 / 59,8 | 59,8-59,9 / 59,8 / 59,8 |
+| Story g3100-4300 | 1 / 2 / 3 | 42,5-42,6 / 42,4 / 42,4-42,5 | 42,5-42,6 / 42,6 / 42,6 |
+| 3D-Dialog g4500-5600 | 1 | 29,9 / 29,9 | 29,9 / 29,9 |
+| 3D-Dialog | 2 | 29,2 | 29,9 |
+| 3D-Dialog | 3 | 29,6 / 27,0 | 29,9 / 29,9 |
+| 3D-Dialog | 3 + `--texture-filter xbrz` | 19,9 | 29,9 |
+
+* Ohne Fremdlast lag master hier schon nahe 30 (frueher gemessene 20-24
+  bei Skala 2/3 entstehen, sobald die GX-Arbeit je Gast-Frame ueber
+  33,3 ms rutscht: Fremdlast, Texturfilter). Massgeblich ist deshalb der
+  Abstand zur Schwelle: GX-Befehlszeit je Gast-Frame deterministisch
+  master ~34-39 ms (Skala 3), perf 27,2 ms; mit xbrz kippte master in
+  Echtzeit auf 20, perf bleibt bei 30.
+* Raetsel 001 (deterministisch, `fixture-raetsel1 --target 7400`, Wandrate
+  im Fenster g6901-7201, GPU-gebunden; in Echtzeit treffen die Eingaben
+  nicht): Skala 1 94,9 -> 105,8, Skala 2 80,1 -> 86,9 Gast-Frames/s
+  (je 1 Lauf; GX dort 7,5 ms bzw. 11,1 ms je Gast-Frame).
+* GPU-Auslastung im Dialog (nvidia-smi): Skala 1 26 %, Skala 3 34 %,
+  mit xbrz 45 % (perf) - die GPU ist nirgends der Engpass.
+* Beobachtung (nicht geaendert, offen): Im Trace kommt der P3D-Interrupt
+  einer Liste ~1 ms vor dem Ende des GX-Befehls an - er wird gemeldet,
+  sobald die Liste das Interrupt-Register schreibt (in `p_run_list`),
+  `hw_flush_to_guest` schreibt das Ergebnis erst danach in den Gast.
+  Folgebefehle der GX-Queue (DisplayTransfer) warten korrekt; liest
+  Gastcode das Ziel direkt nach P3D, saehe er noch alte Bytes.
+* Mit 4 parallelen Rechenprozessen (8 Kerne) blieben bei Skala 3 beide
+  nahe 30 (master 29,6, perf 29,8); die frueheren Einbrueche auf 20 kamen
+  mit einem zweiten port.exe (CPU, GPU und Speicher geteilt).
 
 ## Daily Puzzle / SpotPass-Download (2026-11-27, Branch boss-service)
 
