@@ -234,6 +234,12 @@ unsigned char *hw_guest_access(const unsigned char *p, uint64_t len, int mode,
  * das Rueckschreiben schreibt, waehrend die Seiten der Hauptansicht base
  * noch geschuetzt sind. Erst damit veroeffentlicht hw_publish asynchron. */
 void hw_set_guest_alias(unsigned char *base, unsigned char *alias, size_t size);
+/* MemoryFill ueber Bereiche mit ausstehenden Ergebnissen: hw_guest_fill_begin
+ * wirkt wie hw_guest_access(..., mode 1), haelt aber hw_lock und laesst die
+ * Seiten verworfener Ergebnisse geschuetzt, bis der Aufrufer ueber den
+ * gelieferten Zeiger geschrieben hat und hw_guest_access_done() ruft. */
+unsigned char *hw_guest_fill_begin(const unsigned char *p, uint64_t len, const char *why);
+void hw_guest_access_done(void);
 
 /* Vor einer Gast-Schreiboperation (MemoryFill, DisplayTransfer,
  * TextureCopy, Software-Draw): ausstehende GPU-Ergebnisse zuerst ins

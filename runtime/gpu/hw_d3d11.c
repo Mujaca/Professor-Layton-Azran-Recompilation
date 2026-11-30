@@ -4228,21 +4228,46 @@ static void pub_prot(uintptr_t lo, uintptr_t hi, DWORD prot)
     if (hi > lo) VirtualProtect((void *)lo, (SIZE_T)(hi - lo), prot, &old);
 }
 
-/* Schutz von e aufheben; Seiten, die ein anderer lebender Eintrag teilt,
- * bleiben geschuetzt. */
-static void pub_unprotect(HwPub *e)
+/* MemoryFill (mode 1): verworfene Eintraege bleiben geschuetzt, bis der Fill
+ * geschrieben ist (hw_guest_access_done); bis dahin zaehlen ihre Seiten wie
+ * lebende Eintraege. Aufrufer haelt hw_lock ueber den ganzen Ablauf. */
+#define HW_DEFER_N HW_PUB_N
+static uintptr_t g_defer_lo[HW_DEFER_N], g_defer_hi[HW_DEFER_N];
+static int g_defer_n, g_defer_on;
+
+/* Seite pg (Startadresse) von einem lebenden Eintrag ausser e oder einem
+ * aufgeschobenen Bereich geschuetzt? */
+static int pub_page_covered(uintptr_t pg, const HwPub *e)
 {
     int i;
-    if (e->phi <= e->plo) return;
-    pub_prot(e->plo, e->phi, PAGE_READWRITE);
     for (i = 0; i < HW_PUB_N; i++) {
-        HwPub *f = &g_pub[i];
-        uintptr_t lo, hi;
-        if (!f->used || f == e || f->phi <= f->plo) continue;
-        lo = f->plo > e->plo ? f->plo : e->plo;
-        hi = f->phi < e->phi ? f->phi : e->phi;
-        if (hi > lo) pub_prot(lo, hi, PAGE_NOACCESS);
+        const HwPub *f = &g_pub[i];
+        if (f->used && f != e && f->phi > f->plo && pg >= f->plo && pg < f->phi) return 1;
     }
+    for (i = 0; i < g_defer_n; i++)
+        if (pg >= g_defer_lo[i] && pg < g_defer_hi[i]) return 1;
+    return 0;
+}
+
+/* Schutz von [lo, hi) aufheben, aber nur fuer Seiten, die kein anderer
+ * lebender Eintrag (bzw. aufgeschobener Bereich) braucht: es gibt keinen
+ * Moment, in dem eine fremde ausstehende Seite lesbar ist. */
+static void pub_unprotect_range(uintptr_t lo, uintptr_t hi, const HwPub *e)
+{
+    uintptr_t pg = lo, run = 0;
+    int in_run = 0;
+    for (; pg < hi; pg += g_page) {
+        int cov = pub_page_covered(pg, e);
+        if (!cov && !in_run) { run = pg; in_run = 1; }
+        if (cov && in_run) { pub_prot(run, pg, PAGE_READWRITE); in_run = 0; }
+    }
+    if (in_run) pub_prot(run, hi, PAGE_READWRITE);
+}
+
+static void pub_unprotect(HwPub *e)
+{
+    if (e->phi <= e->plo) return;
+    pub_unprotect_range(e->plo, e->phi, e);
     e->plo = e->phi = 0;
 }
 
@@ -4393,6 +4418,13 @@ static void pub_resolve(HwPub *e, const char *why)
 
 static void pub_drop(HwPub *e)
 {
+    if (g_defer_on && e->phi > e->plo && g_defer_n < HW_DEFER_N) {
+        /* Seiten erst nach dem Fill freigeben (hw_guest_access_done). */
+        g_defer_lo[g_defer_n] = e->plo;
+        g_defer_hi[g_defer_n] = e->phi;
+        g_defer_n++;
+        e->plo = e->phi = 0;
+    }
     pub_unprotect(e);
     pub_post(e, 0);
     g_rb_drop++;
@@ -4421,6 +4453,15 @@ static void pub_access_l(const unsigned char *p, uint64_t len, int mode, const c
         if (!e->used) continue;
         elo = (uintptr_t)e->mem;
         ehi = (uintptr_t)e->mem + e->len;
+        /* Lesen ausserhalb des Zeilenbands braucht kein Ruecklesen: dort sind
+           GPU-Inhalt und Gastbytes gleich, und das spaetere Rueckschreiben
+           schreibt dort dieselben Bytes. Ein Schreiber, der dort etwas
+           aendert, ist entweder gemeldet (mode 1/2 -> vorher zurueck bzw.
+           verworfen) oder loest am geschuetzten Seitenbereich den Handler aus
+           (erst zurueck, dann schreiben). Schreibt die CPU vor dem
+           Veroeffentlichen (waehrend der Liste) in das Ziel, ueberschreibt
+           das Rueckschreiben dies wie das fruehere synchrone Rueckschreiben
+           am Listenende - unabhaengig vom Zeilenband. */
         if (mode == 0) {
             if (e->dhi <= e->dlo) continue;     /* nichts veraendert */
             elo = (uintptr_t)e->mem + e->dlo;
@@ -4497,13 +4538,16 @@ static LONG CALLBACK pub_veh(EXCEPTION_POINTERS *ep)
             hit = 1;
         }
     }
-    hw_lock_leave();
-    if (hit) return EXCEPTION_CONTINUE_EXECUTION;
-    /* Ein anderer Thread hat den Eintrag inzwischen zurueckgeschrieben. */
-    if (VirtualQuery((void *)a, &mbi, sizeof(mbi)) == sizeof(mbi) &&
+    /* Entscheidung unter der Sperre (niemand veroeffentlicht dazwischen neu):
+       ist die Seite jetzt zugreifbar (ein anderer Thread hat den Eintrag
+       inzwischen zurueckgeschrieben), Befehl wiederholen; eine neue
+       Veroeffentlichung derselben Seite wuerde danach wieder hier landen.
+       Sonst ist es kein Fehler unseres Seitenschutzes. */
+    if (!hit && VirtualQuery((void *)a, &mbi, sizeof(mbi)) == sizeof(mbi) &&
         (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0)
-        return EXCEPTION_CONTINUE_EXECUTION;
-    return EXCEPTION_CONTINUE_SEARCH;
+        hit = 1;
+    hw_lock_leave();
+    return hit ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 }
 
 /* Einen Teil des aktuellen Ziels veroeffentlichen; Rueckgabe Eintrags-Id. */
@@ -4734,6 +4778,30 @@ void hw_invalidate_texture_range(uint32_t offset, uint32_t bytes)
 { hw_lock_enter(); hw_invalidate_texture_range_l(offset, bytes); hw_lock_leave(); }
 void hw_sync_guest(void) { hw_lock_enter(); hw_sync_guest_l(); hw_lock_leave(); }
 int hw_publish(void) { int r; hw_lock_enter(); r = hw_publish_l(); hw_lock_leave(); return r; }
+/* MemoryFill: wie hw_guest_access(p, len, 1, why), aber die Sperre bleibt
+ * gehalten und verworfene Seiten bleiben geschuetzt, bis der Aufrufer den
+ * Fill ueber den gelieferten Zeiger geschrieben hat und
+ * hw_guest_access_done() ruft. Gastzugriffe in der Zwischenzeit warten im
+ * Handler auf die Sperre und sehen danach die Fill-Bytes, nie den Stand vor
+ * dem Rendern. */
+unsigned char *hw_guest_fill_begin(const unsigned char *p, uint64_t len, const char *why)
+{
+    if (!g_hw_cs_init) return (unsigned char *)p;
+    hw_lock_enter();
+    g_defer_on = 1;
+    pub_access_l(p, len, 1, why ? why : "fill");
+    g_defer_on = 0;
+    return gv(p);
+}
+void hw_guest_access_done(void)
+{
+    int i, n;
+    if (!g_hw_cs_init) return;
+    n = g_defer_n;
+    g_defer_n = 0;          /* eigene Bereiche nicht mehr als belegt zaehlen */
+    for (i = 0; i < n; i++) pub_unprotect_range(g_defer_lo[i], g_defer_hi[i], NULL);
+    hw_lock_leave();
+}
 void hw_release_target(void) { hw_lock_enter(); hw_release_target_l(); hw_lock_leave(); }
 unsigned char *hw_guest_access(const unsigned char *p, uint64_t len, int mode, const char *why)
 {

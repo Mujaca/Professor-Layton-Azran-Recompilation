@@ -5107,6 +5107,10 @@ static void y2r_command(Ipc *r, uint32_t *p) {
                 uint32_t a_v = g_y2r.src_v.address;
                 uint32_t a_dst = g_y2r.dst.address;
                 if (g_y2r_dump_dir[0] != '\0') y2r_dump_inputs(&mem, &g_y2r);
+                /* Arbeitspaket 10: Ausgabebereich vor dem Schreiben melden
+                   (ausstehende GPU-Ergebnisse dort zuerst in den Gast). */
+                gpu_pica_guest_access(g_cur_mem + (a_dst & 0x1FFFFFFFu),
+                                      g_y2r.dst.image_size, 2, "y2r_ziel");
                 conv = y2r_perform_conversion(&mem, &g_y2r);
                 if (getenv("HLE_Y2R_LOG")) {
                     /* Nur lesend: Mittelwerte der ersten 4096 Y-Bytes, der
@@ -5152,10 +5156,8 @@ static void y2r_command(Ipc *r, uint32_t *p) {
                        laden (sonst bleibt ein von Y2R beschriebener Puffer
                        auf dem alten D3D-Stand). */
                     gpu_cs_enter();   /* nicht parallel zu einer laufenden Liste */
-                    gpu_pica_guest_access(g_cur_mem + (g_y2r.dst.address & 0x1FFFFFFFu),
-                                          g_y2r.dst.image_size, 2, "y2r_ziel");
                     gpu_pica_invalidate_guest();
-                    gpu_pica_invalidate_tex_range(g_y2r.dst.address & 0x1FFFFFFFu,
+                    gpu_pica_invalidate_tex_range(a_dst & 0x1FFFFFFFu,
                                                   g_y2r.dst.image_size);
                     gpu_cs_leave();
                 }

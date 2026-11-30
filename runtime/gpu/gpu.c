@@ -5459,23 +5459,29 @@ static void p_ext_memory_fill(ArmCpu *c, int index, int intr_index)
        das Ziel verwerfen (der naechste HW-Draw laedt neu aus dem Gast).
        Ein noch nicht zurueckgelesenes Ergebnis, das der Fill ganz
        ueberschreibt, wird verworfen statt gelesen. */
+    int held = 0;
     if (g_hw_render) hw_release_target();
     p_hw_tex_gen_bump();
     {
         uint32_t gs = gpu_pica_phys_to_guest(start);
         uint32_t ge = gpu_pica_phys_to_guest(end);
         if (ge > gs) {
-            /* Genau die Bytes, die p_mem_fill schreibt (ganze Elemente). */
+            /* Genau die Bytes, die p_mem_fill schreibt (ganze Elemente).
+               Verworfene Ergebnisse bleiben geschuetzt, bis der Fill steht
+               (hw_guest_access_done): ein Gastzugriff dazwischen sieht nie
+               den Stand vor dem Rendern. */
             uint64_t so = gs & 0x1FFFFFFFu, eo = ge & 0x1FFFFFFFu;
             uint32_t bpp = (control & 0x200u) ? 4u : (control & 0x100u) ? 3u : 2u;
-            if (start != 0u && so < eo && eo <= c->mem_size)
-                gpu_pica_guest_access(c->mem + so, (uint32_t)((eo - so) / bpp * bpp), 1,
-                                      "memfill");
+            if (g_hw_render && start != 0u && so < eo && eo <= c->mem_size) {
+                hw_guest_fill_begin(c->mem + so, (eo - so) / bpp * bpp, "memfill");
+                held = 1;
+            }
             gpu_pica_invalidate_tex_range(gs, ge - gs);
         }
     }
     p_mem_fill(c, gpu_pica_phys_to_guest(start), gpu_pica_phys_to_guest(end),
                value, control);
+    if (held) hw_guest_access_done();
     f[3] = (control & ~1u) | 2u;
     if (start != 0u && intr_index >= 0 && p_irq_handler)
         p_irq_handler(intr_index);      /* PSC0/PSC1 */
