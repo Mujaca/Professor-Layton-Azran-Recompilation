@@ -204,6 +204,10 @@ Ab M4 sind Bildvergleiche zulässig, vorher nicht.
     DisplayTransfer und Textur je Halbbild (docs/GAME_NOTES.md "Ruecklesen
     bei Bedarf"); Einbrueche durch Leistungsstufenwechsel hier nicht gezielt
     reproduziert.
+    Folgeschritt (vom Nutzer gewaehlt 2026-11-30): die zwei verbliebenen
+    Wartestellen je Halbbild (CPU-DisplayTransfer auf dem Bildschirmziel,
+    Textur ueber dem Figurenziel) ohne synchrones Ruecklesen bedienen.
+    Stand 2026-11-30: begonnen, Branch readback2.
 11. **Weitere offene Themen** (Sammelliste 2026-11-30, nicht begonnen):
     scharfe Schrift per Texturersatz (Mod-Stufe, siehe 5), `draw.*` fuer
     Lua, RomFS-Mods mit laengeren Texten/neuen Archiv-Eintraegen,
