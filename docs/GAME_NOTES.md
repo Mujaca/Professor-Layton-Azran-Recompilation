@@ -319,7 +319,7 @@ Struktur je Draw statt Registerlesen je Pixel.
   (0,1)..(0,3), runter bis (3,3), Ziel (3,2) "Froenborg". Beim ersten Mal
   verschluckt ein Tutorial-Hinweis den ersten Tipp. Danach Erklaerung,
   Prologende, Mysteries-Bildschirm ("OK!"), dann erstes Speicherangebot
-  ("Save your progress?" OK! bei 100,147 -> Slot-Auswahl).
+  (Speicherfrage, OK! bei 100,147 -> Slot-Auswahl).
 * Gast-Zaehler auf Standbildern: zeigt das Spiel ein unveraendertes Bild
   (z. B. Raetsel-Titel "001", wartet auf Beruehrung), veroeffentlicht es kaum
   neue FrameBufferInfos - der Zaehler steigt dann nur ~1 je 20 Host-Frames.
@@ -494,7 +494,7 @@ Luftschiff in Raetsel 001 nur in geraden Gast-Frames (halbe Pixelposition,
 Pixel (MAD 0,6-0,85). Die SW-Rechnung haengt zudem an FMA-Kontraktion des
 Compilers (zig cc nativ: 147 vfmadd in gpu.c).
 
-## Texturfilter der internen Aufloesung (2026-11-27, Branch texture-filter)
+## Texturfilter der internen Aufloesung (2026-11-27, Branch texture-filter, in master 2c025fc)
 
 * **Textbox ohne Zwischenziel:** Diagnosezaehlung im 3D-Dialog Froenborg
   (Skala 3, je Draw Ziel + gebundene Texturen, Textur == Farbziel einer
@@ -536,7 +536,7 @@ Compilers (zig cc nativ: 147 vfmadd in gpu.c).
   ungefiltertes Sampling vorab mit konstanten Einheiten (kein Gewinn,
   Uebersetzen 14 s).
 
-## Performance 3D-Dialog (Arbeitspaket 8, 2026-11-30, Branch perf)
+## Performance 3D-Dialog (Arbeitspaket 8, 2026-11-30, Branch perf, in master 485295d)
 
 **Befund: die serielle GX-Arbeit je Gast-Frame entscheidet, nicht die GPU.**
 
@@ -624,8 +624,15 @@ port.exe; je 1-2 Laeufe, Spiel begrenzt den Dialog auf 30, Titel/Menue auf
 * Mit 4 parallelen Rechenprozessen (8 Kerne) blieben bei Skala 3 beide
   nahe 30 (master 29,6, perf 29,8); die frueheren Einbrueche auf 20 kamen
   mit einem zweiten port.exe (CPU, GPU und Speicher geteilt).
+* Nachtrag (ab9c48e): Einbrueche auf 3-6 Gast-fps fuer Sekunden mit
+  `--fps`/`--debug` kamen nicht vom Spiel, sondern von der Statuszeilen-
+  Ausgabe per GDI auf dem Swapchain-Puffer (hielt `hw_lock` ~12 ms je
+  Bild, docs/FRONTEND.md). Gelegentliche weitere
+  Einbrueche: folgen auf Wechsel der GPU-Leistungsstufe (P-State), der
+  synchrone Ruecklesevorgang wartet den Stillstand ab (`rueck_ms` 2-3 s je
+  5 s, `HLE_GXSTAT`, 058b985); Details docs/ROADMAP.md Arbeitspaket 8.
 
-## Daily Puzzle / SpotPass-Download (2026-11-27, Branch boss-service)
+## Daily Puzzle / SpotPass-Download (2026-11-27, Branch boss-service, in master a2984da)
 
 Weg: Titel -> Bonuses (Slot waehlen) -> Daily Puzzle -> Begruessung
 weitertippen -> Download -> OK! (Szene `daily-puzzle`). Ablauf des Spiels:
@@ -636,8 +643,8 @@ BOSS-ExtData `0xA86` anlegen, boss:U `InitializeSession`,
 `GetNsDataIdList(0x00010008)`, 21 x `SendProperty`, `RegisterImmediateTask`,
 dann ac:u `ConnectAsync`. Ohne Netz: `GetConnectResult` Fehler, ac
 `GetLastErrorCode`, Fehler-Applet 0x406 (Request/Response, Start, WakeupByExit),
-danach DSP-Komponente neu laden und die eigene Meldung "An error has
-occurred." mit OK!. Das Datum oben (01/01/1900) zeigt das Spiel schon vor dem
+danach DSP-Komponente neu laden und eine eigene Fehlermeldung mit
+Bestaetigungsknopf. Das Datum oben (01/01/1900) zeigt das Spiel schon vor dem
 Download (keine Daten vorhanden).
 
 ## Lupenmodus (Untersuchung)

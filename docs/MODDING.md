@@ -5,6 +5,11 @@ Meilenstein; Abnahmekriterien legt der Mensch in `docs/ROADMAP.md` fest.
 Anleitung fuer Mod-Nutzer und -Autoren (englisch):
 [`MODDING_GUIDE.md`](MODDING_GUIDE.md).
 
+Umsetzungsstand 2026-11-30 (master 058b985): Stufe A und B (ohne `draw`)
+in master seit 8d3f78a, Stufe C und Beispiel-Mod Lupe seit 3fd302a.
+Offen: `draw.*`, Texturersatz (scharfe Schrift), laengere Texte und neue
+Archiv-Eintraege.
+
 ## Grundsätze
 
 * Mods sind eine **Nutzerfunktion**, kein Mittel gegen Runtime-Fehler. Die
@@ -70,7 +75,7 @@ wird ins Log geschrieben.
   Laden des Test-Spielstands). Erzeugt per Rezept aus dem eigenen Dump; der
   Nachweis läuft deterministisch (`scene.py`) mit und ohne Mod.
 
-### Stand Stufe A (2026-11-26, Branch mods-overlay)
+### Stand Stufe A (2026-11-26, Branch mods-overlay, in master 8d3f78a)
 
 Umgesetzt: A1, Modkit, A2, Test-Mod. Code: `runtime/kernel/romfs_overlay.c`
 (generisch, keine Spielnamen/-adressen), Anbindung in `hle.c`
@@ -168,7 +173,7 @@ erprobt, laengere Texte brauchen Wissen ueber die Offsets in Abschnitt 1
     (Screenshots unverändert); erst nach M17 (Swapchain-Ausgabe)
   * `log(...)` – in die Logdatei
 
-### Stand Stufe B (2026-11-26, Branch mods-overlay, ohne `draw`)
+### Stand Stufe B (2026-11-26, Branch mods-overlay, in master 8d3f78a, ohne `draw`)
 
 Umgesetzt: Lua 5.4.7 unveraendert unter `third_party/lua` (Herkunft,
 Pruefsumme und gebaute Dateien: `third_party/README.md`), eine VM in
@@ -276,7 +281,7 @@ Gate-Test mit synthetischen Skripten: `tests/lua_host_test.py`.
   `hook.replace(addr, fn)`; Register über `regs.r0` … Hooks laufen im
   Gast-Thread mit Staffelstab.
 
-### Stand Stufe C (Branch mod-hooks)
+### Stand Stufe C (2026-11-30, Branch mod-hooks, in master 3fd302a)
 
 **Codegen** (`tools/recomp/cli.py`, generisch). Der generierte Code
 bekommt eine Flag-Tabelle `uint8_t arm_hook_flags[N]` (ein Byte je Eintrag
@@ -363,7 +368,7 @@ falschen Funktionstabelle).
   Lupe auf `host.mouse()` setzen, Klick = kurzes Antippen, Systemzeiger nur
   in diesem Modus ausblenden. Adressen stehen nur im Mod.
 
-### Beispiel-Mod Lupe (`mods-examples/magnifier-mouse`, Branch mod-hooks)
+### Beispiel-Mod Lupe (`mods-examples/magnifier-mouse`, in master 3fd302a)
 
 **Verhalten des Spiels (deterministisch belegt, Szene `lupe` in
 `tools/scene.py`: Continue Slot 1, Dialoge weitertippen, Lupensymbol
@@ -438,7 +443,9 @@ mods\magnifier-mouse`, `out\port.exe --mods`, Spielstand bis zum Lupenmodus
 (Lupensymbol oben rechts auf dem Touchscreen antippen). Erwartet: Zeiger ueber dem
 oberen Bildschirm unsichtbar, Lupe folgt der Maus (ohne Klick), am Rand
 schwenkt die Kamera, Linksklick untersucht; ueber dem Touchscreen und
-ausserhalb des Modus normaler Zeiger, Klicks wirken dort wie bisher.
+ausserhalb des Modus normaler Zeiger. Klicks auf den Touchscreen wirken wie
+bisher; ausserhalb des Modus tippt ein Linksklick ueber dem oberen
+Bildschirm die Touchscreen-Mitte an, ESC verlaesst den Raum ("Back to Map").
 
 Offen: nur im ersten Lupenmodus (Luftschiff) erprobt; dass andere Raeume
 dieselbe Native/denselben Knotennamen nutzen, ist plausibel (ein Skript),

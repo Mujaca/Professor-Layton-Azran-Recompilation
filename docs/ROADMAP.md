@@ -48,7 +48,7 @@ Azahar-Referenz (`reports/azahar_trace.txt`) und meldet:
 
 Ab M4 sind Bildvergleiche zulässig, vorher nicht.
 
-## Stand und nächste Arbeitspakete (Stand 2026-11-26, master 4a442a1)
+## Stand und nächste Arbeitspakete (Stand 2026-11-30, master 058b985)
 
 | # | Stand | Beleg |
 |---|---|---|
@@ -63,7 +63,7 @@ Ab M4 sind Bildvergleiche zulässig, vorher nicht.
 | M14 | erreicht | Nutzer: erstes Rätsel gespielt, gespeichert, „Continue“ lädt in Froenborg |
 | M15 | erreicht | Logo gegen FFmpeg mittlere Abweichung 0,91; übrige Filme: Nutzer-Sichttest 2026-11-26 ohne Farbfehler, als Abnahme bestätigt |
 | M16 | erreicht | Speichern/Laden („Continue“) und Soundeffekte vom Nutzer bestätigt |
-| M17 | erreicht | Nutzer-Sichttest 2026-11-26 (x3: Einbruch im 3D-Dialog bemerkt, als Arbeitspaket 8 Performance festgehalten); 2026-11-26, Branch m17-hw-default: HW-Renderer Standard (`--renderer soft` = Referenz); Bilder per GPU-DisplayTransfer aus Oberflaechen in interner Aufloesung, Ausgabe je Fenster ueber D3D11-Swapchain, `--scale 1..4` / `[display] scale`. Bildvergleich: native Bilder bei Skala 1, 2 und 3 bitgleich zu master (froenborg 89/89), M9-Werte damit unveraendert (oben MAD 0,60 / Raetsel 0,48). Gast-fps Echtzeit HW / SW: Titel 59,7-59,8 / 12,0; Slot-Menue 29,9 / 19,9; 3D-Dialog 28,0-29,9 (Skala 2: 21,6-23,6, Skala 3: 21,0-22,1) / 4,3; Raetsel 001 (g7000-8300) 54,6 (Skala 2: 49,7) / 12,3. Sichttest durch den Nutzer offen |
+| M17 | erreicht | Nutzer-Sichttest 2026-11-26 (x3: Einbruch im 3D-Dialog bemerkt, als Arbeitspaket 8 Performance festgehalten); 2026-11-26, Branch m17-hw-default (in master 3d2b643): HW-Renderer Standard (`--renderer soft` = Referenz); Bilder per GPU-DisplayTransfer aus Oberflaechen in interner Aufloesung, Ausgabe je Fenster ueber D3D11-Swapchain, `--scale 1..4` / `[display] scale`. Bildvergleich: native Bilder bei Skala 1, 2 und 3 bitgleich zu master (froenborg 89/89), M9-Werte damit unveraendert (oben MAD 0,60 / Raetsel 0,48). Gast-fps Echtzeit HW / SW: Titel 59,7-59,8 / 12,0; Slot-Menue 29,9 / 19,9; 3D-Dialog 28,0-29,9 (Skala 2: 21,6-23,6, Skala 3: 21,0-22,1) / 4,3; Raetsel 001 (g7000-8300) 54,6 (Skala 2: 49,7) / 12,3 |
 | M18 | erreicht | `port.exe --deterministic` (virtuelle Zeit, VBlank im Gleichschritt); `tools/scene.py froenborg raetsel1 --repro`: je 89/89 Bilder gleich (alle 50 Gast-Frames bis g4450), hw und soft gleiche VBlank→Gast-Frame-Folge |
 
 1. ~~Bildrate Titel/Hauptmenü~~ (M12 erreicht: 60 Gast-fps).
@@ -73,6 +73,10 @@ Ab M4 sind Bildvergleiche zulässig, vorher nicht.
    höhere interne Auflösung.
 4. Offen, niedrige Priorität: seltener Hänger in Rätsel 001 (Nutzer meldet
    beim Spielen), Speicherpfad mit echter Titel-ID.
+   Stand 2026-11-30: beide weiter offen. Ebenfalls offen (aus dem
+   Daily-Puzzle-Download ohne Netz, 8caeef1, in master a2984da): cecd:u
+   `OpenAndRead` und ac `GetLastErrorCode` nicht umgesetzt; der ac:u-Fehlercode
+   `0xE0A09D2E` ist eine Annahme (docs/WORKAROUNDS.md, `ac_command`).
 5. **Modding** (vom Nutzer aufgenommen 2026-11-26, noch kein Meilenstein):
    A. RomFS-Overlay `mods/<name>/romfs/` (Texte, Grafiken, Ton, Filme);
    B. Lua-Skripte (Frame-/Eingabe-Callbacks, Gastspeicher lesen/schreiben,
@@ -87,10 +91,15 @@ Ab M4 sind Bildvergleiche zulässig, vorher nicht.
    API `on_load/on_frame/mem/input/host/guest/log`, Beispiel-Mods in
    `mods-examples/`; deterministischer Nachweis (lesender Mod bildgleich,
    `input.set` == `--press`) in docs/MODDING.md, "Stand Stufe B".
-   Stand 2026-11-30 (Branch mod-hooks): Stufe C umgesetzt (Hook-Pruefung
-   am Anfang jeder uebersetzten Funktion, `hook.before/after/replace` mit
-   `regs`; ohne Mods froenborg 89/89 bitgleich zu master, Kosten in
-   docs/MODDING.md, "Stand Stufe C").
+   Stand 2026-11-30 (in master, Merge 3fd302a): Stufe C umgesetzt
+   (Hook-Pruefung am Anfang jeder uebersetzten Funktion,
+   `hook.before/after/replace` mit `regs`; ohne Mods froenborg 89/89
+   bitgleich zu master, Kosten in docs/MODDING.md, "Stand Stufe C");
+   Eintrittsbedingung `hook.*(addr, fn, when)`, in C geprueft (dff8c88).
+   Beispiel-Mod `mods-examples/magnifier-mouse` (Lupe folgt der Maus,
+   dca16d4; Esc tippt "Back to Map", ab9c48e). Release v0.2.0 (6fc5f53)
+   enthaelt Stufe C. Offen: `draw.*` (Overlay-Zeichnen), Texturersatz /
+   scharfe Schrift, laengere Texte und neue Archiv-Eintraege (Stufe A2).
    QoL-Ideen (als Beispiel-Mods, nicht in der Runtime):
    - Lupenmodus: Lupe folgt dem Mauszeiger, Klick untersucht; eigener
      Cursor nur in diesem Modus (braucht Spielzustand -> Lua, Stufe B).
@@ -108,9 +117,14 @@ Ab M4 sind Bildvergleiche zulässig, vorher nicht.
    `tools/builder.py`, Starter `tools/starter/` (docs/TOOLS.md
    "Builder-Paket"). End-to-End nur mit Stand-in (lokales Python 3.10.6 +
    installierte Pakete statt Downloads): ZIP 110 MiB, Bau aus dem Dump
-   ~8,5 min (kalter zig-Cache), port.exe startet aus `game/out/`. Offen:
-   Downloads der Artefakte (Liste `--print-artefacts`) und ihre SHA-256
-   freigeben/eintragen, danach Lauf mit echten Artefakten; CI.
+   ~8,5 min (kalter zig-Cache), port.exe startet aus `game/out/`.
+   **Erledigt, in master** (Merge f50cc79, 2026-11-27): Artefakte mit
+   SHA-256 in `tools/make_builder.py` festgelegt (4fc4e96; `--fetch` laedt
+   fehlende nach und prueft sie); CI `.github/workflows/release-builder.yml`
+   baut das Paket bei Tags `v*` und haengt es an ein GitHub-Release
+   (fc9c073). Releases: v0.1.0 (fc9c073, erstes), v0.2.0 (6fc5f53), v0.2.1
+   (ab9c48e). Nutzer hat den Builder erfolgreich getestet. Offen:
+   `LaytonBuilder.exe` ist nicht signiert.
 7. **Ruhiger Standardstart** (nach M17): Debug-Overlay/fps im Titel nur mit
    `--debug` bzw. `[debug] overlay = 1` (Teil des M17-Branches); port.exe
    ohne Konsole (`--console` bzw. `[debug] console = 1` zeigt sie);
@@ -128,7 +142,8 @@ Ab M4 sind Bildvergleiche zulässig, vorher nicht.
    Vorgehen: erst profilieren (`[hwtime]`, Host-Profiler), dann je Ursache
    ein Experiment; Bildvergleich (M9-Werte) darf sich nicht verschlechtern.
    Zielwerte legt der Mensch fest.
-   Stand 2026-11-30 (Branch perf): Ursache ist die serielle GX-Arbeit je
+   Stand 2026-11-30 (in master, Merge 485295d; e706ee4, ff94e6b, a4c6594,
+   f286d96): Ursache ist die serielle GX-Arbeit je
    Gast-Frame (master ~31-38 ms gegen die 33,3-ms-Schwelle -> bei
    Fremdlast/Texturfilter 3 statt 2 VBlanks), nicht die GPU (26-45 %).
    Behoben: Clipping-Schnellweg, Zielcache, Kachel-Schnellwege beim
@@ -139,6 +154,24 @@ Ab M4 sind Bildvergleiche zulässig, vorher nicht.
    Native Bilder bitgleich (froenborg 89/89 bei Skala 1, 3, 3+xbrz, auch
    hd-Bilder; Software-Renderer 89/89), M9-Werte unveraendert.
    Details/Messungen: docs/GAME_NOTES.md "Performance 3D-Dialog".
+   Diagnose: `HLE_GXSTAT`, `HLE_FTRACE` (docs/TOOLS.md). Beobachtung, nicht
+   geaendert: der P3D-Interrupt kommt ~1 ms bevor das Ergebnis im
+   Gastspeicher steht (docs/GAME_NOTES.md).
+   Nachtrag 2026-11-30 (ab9c48e, Release v0.2.1): Einbrueche auf 3-6
+   Gast-fps mit `--fps`/`--debug` kamen von GDI (`GetDC`) auf dem
+   Swapchain-Puffer, das `hw_lock` ~12 ms je Bildausgabe hielt;
+   Statuszeilen jetzt als Textur, Sperrzeit je 5 s mit `--fps` bei Skala 3
+   ~3600 -> ~20 ms (docs/FRONTEND.md). 058b985: `HLE_GXSTAT` meldet
+   zusaetzlich `sperre_ms`/`rueck_ms` und `[present]`.
+   Weitere gelegentliche Einbrueche (Messung 2026-11-30, RTX 5070 Ti,
+   20 min mit `HLE_GXSTAT` und nvidia-smi je Sekunde): beide Einbrueche
+   folgen direkt auf einen Wechsel der GPU-Leistungsstufe (P0/P3/P5),
+   `rueck_ms` 2-3 s je 5 s; ohne Stufenwechsel normal. Ursache: der
+   GX-Worker liest nach jeder Liste synchron zurueck (Map wartet auf die
+   GPU) und reicht jeden Stillstand des Treibers ans Spiel weiter; auch
+   ohne Einbruch ~16 % Wartezeit. Abhilfe beim Nutzer: Treiber-Energiemodus
+   "Maximale Leistung bevorzugen" fuer port.exe. Moegliche Folgearbeit
+   (nicht begonnen): Ruecklesen nur bei Bedarf bzw. asynchron, bitgleich.
 9. **Texturfilter der internen Aufloesung** (in master, 2026-11-27): `--texture-filter none|linear|xbrz` / `[display]
    texture_filter`, Standard `none`; nur Anzeige, native Bilder bitgleich
    (froenborg 89/89 bei Skala 1 und Skala 3 mit xbrz). Details und

@@ -31,9 +31,11 @@ to harass me for using it, I will block you.
 
 The game boots, plays its intro films, shows the title screen and menus, lets
 you start a new game or continue a save, and the first puzzle is playable with
-sound and saving. The 3D scenes run at about 30 guest frames per second with
-the hardware renderer. This is a work-in-progress research project: expect
-bugs, slow scenes and occasional hangs. Progress and milestones are tracked in
+sound and saving. The 3D scenes run at a steady ~30 guest frames per second
+with the hardware renderer (the game's own limit), also at a higher internal
+resolution (`--scale 2`/`3`, including `--texture-filter xbrz`). This is a
+work-in-progress research project: expect bugs, slow scenes and occasional
+hangs. Progress and milestones are tracked in
 [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ## Using the builder
@@ -150,6 +152,9 @@ runtime/kernel/    SVCs, threads, IPC, 3DS services
 runtime/gpu/       PICA200 (software rasterizer, D3D11 renderer), texture decoders
 runtime/audio/     DSP emulation (HLE), audio output
 runtime/platform/  Win32 window, input
+runtime/modding/   mod Lua host and function hooks
+mods-examples/     example mods (Lua, no game content)
+third_party/       vendored Lua 5.4 sources (MIT)
 tests/             recompiler, GPU, audio and runtime self-tests
 docs/              roadmap, reference notes, tool docs (mostly German)
 ```

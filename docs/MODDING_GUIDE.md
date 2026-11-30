@@ -245,3 +245,4 @@ Copy-Item -Recurse mods-examples\magnifier-mouse mods\magnifier-mouse
 
 * **Drawing** (`draw.text`, `draw.rect` overlays).
 * Longer replacement text, adding archive entries.
+* Texture replacement (e.g. a sharper, high-resolution font).
