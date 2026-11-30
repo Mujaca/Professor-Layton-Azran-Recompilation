@@ -536,6 +536,95 @@ Compilers (zig cc nativ: 147 vfmadd in gpu.c).
   ungefiltertes Sampling vorab mit konstanten Einheiten (kein Gewinn,
   Uebersetzen 14 s).
 
+## Performance 3D-Dialog (Arbeitspaket 8, 2026-11-30, Branch perf)
+
+**Befund: die serielle GX-Arbeit je Gast-Frame entscheidet, nicht die GPU.**
+
+* Zeitleiste (`HLE_FTRACE`, Echtzeit, Dialog Froenborg): Der Render-Thread
+  (Scheduler-Index 6) reicht je Gast-Frame ~8 Kommandolisten einzeln ein
+  und wartet jeweils auf P3D; der GX-Worker arbeitet sie ohne Luecke ab.
+  Je Gast-Frame zwei Durchgaenge aus [Figuren-Zwischenziel ~10 ms,
+  Bildschirm ~5-7 ms, DisplayTransfer 0,5 ms]. master Skala 1: Ende nach
+  ~34-36 ms, Skala 3: ~37,6 ms - also knapp nach dem zweiten VBlank
+  (33,3 ms), das Bild kommt erst am dritten: 20 statt 30 Gast-fps. Die
+  Rate springt deshalb zwischen 20 und 30 (Skala 1 schwankte zwischen
+  21 und 26 Gast-fps je Lauf). Diese Trace-Laeufe hatten zeitweise
+  Fremdlast (zweiter port.exe); ohne sie liegt master knapp unter der
+  Schwelle (Echtzeit-Tabelle unten) - der Einbruch haengt also am
+  fehlenden Abstand.
+* GPU-Auslastung im Dialog (nvidia-smi) nur 36-42 % (Skala 3). Gast-CPU
+  kaum beteiligt (Hauptthread 89 % im Arbiter, Render-Thread wartet).
+* Profil GX-Worker (Sampler mit Modulzuordnung, Skala 3, master): aktiv
+  54 %, davon `p_shader_run` 7 %, `p_clip_edge` 6 %, `hw_begin_draw` 5 %,
+  `p_emit_tri`/`p_raster_tri` 5 %, `cov_mark`+`cov_row_span` 8 %,
+  `hw_flush_to_guest` 4 %, `depth_from_guest` 3 %, CPU-DisplayTransfer 2 %,
+  Treiber 2-3 %; der Rest wartet (Rueckschreiben, Raster-Pool, Leerlauf).
+* `HLE_GTIME` misst je Draw/Dreieck mit QPC und kostet dabei selbst bis
+  zu ~20 % (Skala 1: 21 statt 26 Gast-fps) - fps nie mit `HLE_GTIME`
+  vergleichen. Fuer A/B: `HLE_GXSTAT` (CPU-Zyklen des GX-Workers je
+  Gast-Frame, unempfindlich gegen fremde Last) und deterministische Laeufe
+  (Gast wartet jeden GX-Befehl ab, Rate ohne VBlank-Raster). Waehrend der
+  Messungen lief zeitweise ein zweiter port.exe (anderer Worktree):
+  Wandzeit-Raten schwankten bis 30 %, daher je Variante mehrere Laeufe.
+
+Experimente (deterministisch, froenborg bis g5400, Dialog ab g4500; GX =
+Befehlszeit bzw. Worker-Zyklen je Gast-Frame, `HLE_GXSTAT`):
+
+| Hypothese / Variante | Ergebnis | Entscheidung |
+|---|---|---|
+| Map beim Rueckschreiben wartet auf den internen Durchgang: diesen in einen Deferred Context, Ausfuehrung erst hinter der Rueckschreibkopie | 22,3 statt 25,3 Gast-fps (je 3 Laeufe), `warten` stieg | verworfen (die GPU arbeitet die Kette trotzdem seriell ab; ExecuteCommandList + Zustand kosten) |
+| Interne Momentaufnahmen serialisieren die GPU (Experiment ohne, falsches Bild) | Echtzeit unveraendert 20 Gast-fps; GX -0,3 ms/Frame | nicht die Ursache |
+| Interner Durchgang ganz ohne Draws/Kopien (Experiment) | GX 28,2 -> 26,8 ms/Frame (Skala 3 nach den Fixes) | Restkosten der internen Aufloesung ~1,4 ms/Frame |
+| Clipping jedes Dreiecks gegen 7 Ebenen: Schnellweg fuer klar innen liegende Dreiecke | 116,9 -> 102,5 MZyklen/Frame | uebernommen (bitgleich) |
+| Zielwechsel legt alle D3D-Ziele neu an: Zielcache | 102,5 -> 101,9 MZyklen; `behalten=0` (MemoryFill loescht die Ziele je Halbbild) | uebernommen (spart Anlegen) |
+| Laden/Rueckschreiben pixelweise: Kachel-Schnellweg RGBA8/D16/D24S8; Oberflaechen-Pflege nur fuer Bildschirmziele (bisher bei Skala 3 je Laden des Figurenziels Farb-, Tiefen- und 8 Stencil-Durchgaenge in 1536x2400 plus Hashes) | GX 30,4 -> 28,2 ms/Frame (Skala 3) | uebernommen (bitgleich, hd-Bilder auch) |
+| Raster-Pool-Uebergabe mit aktivem Warten statt Ereignis (Weckzeit) | GX 28,1 -> 28,0 ms/Frame, mehr CPU | verworfen |
+| MemoryFill (je Halbbild mehrere MB) Element fuer Element: Muster einmal schreiben, verdoppelnd kopieren | 97,1 -> 93,0 MZyklen/Frame, GX 28,3 -> 27,2 ms/Frame | uebernommen (gleiche Bytes) |
+
+Ergebnis deterministisch (Dialog, GX-Befehlszeit je Gast-Frame): Skala 1
+27,2 ms, Skala 3 28,1 ms vor bzw. 27,2 ms nach dem MemoryFill-Schnellweg
+(master Skala 3: 34-39 ms). Die interne
+Aufloesung kostet damit noch ~1 ms je Gast-Frame; die Grundlast (~27 ms
+Vertex-Shading, Clipping, Ueberlappungspruefung, D3D-Aufrufe, Laden und
+Rueckschreiben der Ziele) liegt knapp unter der 33-ms-Schwelle.
+
+Echtzeit (Stand a4c6594 gegen master e0d2bc6, `--realtime`, Gast-fps aus den
+`[port]`-Zeilen je 300 Host-Frames, Fenster Standardgroesse, kein zweiter
+port.exe; je 1-2 Laeufe, Spiel begrenzt den Dialog auf 30, Titel/Menue auf
+60; "Story" = Rueckblick-Bildschirme g3100-4300, wechselt zwischen 60 und 30):
+
+| Szene | Skala | master | perf |
+|---|---|---|---|
+| Titel g1800-2450 | 1 / 2 / 3 | 59,8 / 59,7 / 59,8 | 59,8 / 59,8 / 59,8 |
+| Slot-Menue g2400-2760 | 1 / 2 / 3 | 59,6-59,8 / 59,7 / 59,8 | 59,8-59,9 / 59,8 / 59,8 |
+| Story g3100-4300 | 1 / 2 / 3 | 42,5-42,6 / 42,4 / 42,4-42,5 | 42,5-42,6 / 42,6 / 42,6 |
+| 3D-Dialog g4500-5600 | 1 | 29,9 / 29,9 | 29,9 / 29,9 |
+| 3D-Dialog | 2 | 29,2 | 29,9 |
+| 3D-Dialog | 3 | 29,6 / 27,0 | 29,9 / 29,9 |
+| 3D-Dialog | 3 + `--texture-filter xbrz` | 19,9 | 29,9 |
+
+* Ohne Fremdlast lag master hier schon nahe 30 (frueher gemessene 20-24
+  bei Skala 2/3 entstehen, sobald die GX-Arbeit je Gast-Frame ueber
+  33,3 ms rutscht: Fremdlast, Texturfilter). Massgeblich ist deshalb der
+  Abstand zur Schwelle: GX-Befehlszeit je Gast-Frame deterministisch
+  master ~34-39 ms (Skala 3), perf 27,2 ms; mit xbrz kippte master in
+  Echtzeit auf 20, perf bleibt bei 30.
+* Raetsel 001 (deterministisch, `fixture-raetsel1 --target 7400`, Wandrate
+  im Fenster g6901-7201, GPU-gebunden; in Echtzeit treffen die Eingaben
+  nicht): Skala 1 94,9 -> 105,8, Skala 2 80,1 -> 86,9 Gast-Frames/s
+  (je 1 Lauf; GX dort 7,5 ms bzw. 11,1 ms je Gast-Frame).
+* GPU-Auslastung im Dialog (nvidia-smi): Skala 1 26 %, Skala 3 34 %,
+  mit xbrz 45 % (perf) - die GPU ist nirgends der Engpass.
+* Beobachtung (nicht geaendert, offen): Im Trace kommt der P3D-Interrupt
+  einer Liste ~1 ms vor dem Ende des GX-Befehls an - er wird gemeldet,
+  sobald die Liste das Interrupt-Register schreibt (in `p_run_list`),
+  `hw_flush_to_guest` schreibt das Ergebnis erst danach in den Gast.
+  Folgebefehle der GX-Queue (DisplayTransfer) warten korrekt; liest
+  Gastcode das Ziel direkt nach P3D, saehe er noch alte Bytes.
+* Mit 4 parallelen Rechenprozessen (8 Kerne) blieben bei Skala 3 beide
+  nahe 30 (master 29,6, perf 29,8); die frueheren Einbrueche auf 20 kamen
+  mit einem zweiten port.exe (CPU, GPU und Speicher geteilt).
+
 ## Daily Puzzle / SpotPass-Download (2026-11-27, Branch boss-service)
 
 Weg: Titel -> Bonuses (Slot waehlen) -> Daily Puzzle -> Begruessung

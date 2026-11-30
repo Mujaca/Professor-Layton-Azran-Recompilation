@@ -100,6 +100,7 @@ static int g_wstat = 0;
 /* Diagnose (HLE_GTIME): Wandzeit der PICA-Kommandolisten-Ausfuehrung
  * (Software-Rasterizer) gegen die Gesamtlaufzeit. Reine Zaehler. */
 static int g_gtime = 0;
+static int g_gxstat = 0;   /* Diagnose (HLE_GXSTAT): GX-Worker je 5 s */
 static unsigned long long g_gtime_us, g_gtime_lists;
 static unsigned long long g_sw_n, g_idle_us;
 static unsigned g_vblank_tick = 0;
@@ -183,8 +184,44 @@ static volatile LONG g_det_quit = 0;
 static uint64_t guest_ns(void);
 static void det_collect(void);
 
+/* Diagnose (HLE_FTRACE=<datei>): Zeitleiste von Gast-Threadzustaenden,
+ * GX-Befehlen, Interrupts und VBlanks fuer die Performance-Analyse
+ * (Arbeitspaket 8). Ringpuffer im Speicher, Ausgabe beim Beenden. Reine
+ * Aufzeichnung, kein Gastzustand. */
+typedef struct { uint64_t t; uint32_t kind, arg; } FtEv;
+#define FT_N (1u << 21)
+static FtEv *g_ft;
+static volatile LONG g_ft_n;
+static const char *g_ft_path;
+enum { FT_ST = 1, FT_ENQ, FT_GXS, FT_GXE, FT_IRQ, FT_VBL };
+static void ft_ev(uint32_t kind, uint32_t arg) {
+    LONG i;
+    LARGE_INTEGER q;
+    if (g_ft == NULL) return;
+    i = (LONG)((uint32_t)(InterlockedIncrement(&g_ft_n) - 1) & (FT_N - 1u));
+    QueryPerformanceCounter(&q);
+    g_ft[i].t = (uint64_t)q.QuadPart;
+    g_ft[i].kind = kind;
+    g_ft[i].arg = arg;
+}
+static void ft_dump(void) {
+    FILE *f;
+    LARGE_INTEGER fq;
+    uint32_t i, n;
+    if (g_ft == NULL || g_ft_path == NULL) return;
+    f = fopen(g_ft_path, "w");
+    if (f == NULL) return;
+    QueryPerformanceFrequency(&fq);
+    n = (uint32_t)g_ft_n < FT_N ? (uint32_t)g_ft_n : FT_N;   /* Ring: Reihenfolge per Zeit */
+    fprintf(f, "freq %lld\n", (long long)fq.QuadPart);
+    for (i = 0; i < n; i++)
+        fprintf(f, "%llu %u %u\n", (unsigned long long)g_ft[i].t, g_ft[i].kind, g_ft[i].arg);
+    fclose(f);
+}
+
 /* Zustandswechsel; mit HLE_YSTAT wird die Zeit je Zustand summiert. */
 static void sched_set(SchedThread *s, LONG st) {
+    if (g_ft) ft_ev(FT_ST, (uint32_t)((s - g_sched) << 8) | (uint32_t)st);
     if (g_ystat) {
         uint64_t now = host_us();
         LONG old = s->state;
@@ -286,9 +323,51 @@ static DWORD WINAPI gx_worker(LPVOID p) {
             SleepConditionVariableSRW(&g_gxq_cv, &g_gxq_srw, INFINITE, 0);
         op = g_gxq[g_gxq_tail % GXQ_N];
         ReleaseSRWLockExclusive(&g_gxq_srw);
-        gpu_cs_enter();
-        gx_exec(&op);
-        gpu_cs_leave();
+        {
+            /* Diagnose (HLE_GXSTAT): Auslastung des GX-Workers je 5 s und
+             * seine CPU-Zyklen je Gast-Frame (QueryThreadCycleTime: haengt
+             * kaum an fremder Last, anders als Wandzeit). Nur je GX-Befehl
+             * gemessen, damit die Messung selbst nichts kostet. */
+            static uint64_t t_win, busy, idle_t0, idle, cyc_acc;
+            static unsigned g_win0;
+            uint64_t t0 = 0;
+            ULONG64 c0 = 0;
+            if (g_gxstat) {
+                t0 = host_us();
+                QueryThreadCycleTime(GetCurrentThread(), &c0);
+                if (idle_t0) idle += t0 - idle_t0;
+            }
+            ft_ev(FT_GXS, op.w[0] & 0xFFu);
+            gpu_cs_enter();
+            gx_exec(&op);
+            gpu_cs_leave();
+            ft_ev(FT_GXE, op.w[0] & 0xFFu);
+            if (g_gxstat) {
+                uint64_t t1 = host_us();
+                ULONG64 c1 = 0;
+                QueryThreadCycleTime(GetCurrentThread(), &c1);
+                cyc_acc += c1 - c0;
+                busy += t1 - t0;
+                idle_t0 = t1;
+                if (t_win == 0) { t_win = t1; g_win0 = g_gsp_guest_frames; }
+                if (t1 - t_win >= 5000000u) {
+                    unsigned nf = g_gsp_guest_frames - g_win0;
+                    printf("[gxstat] gast=%u frames=%u busy_ms=%llu leer_ms=%llu von %llu "
+                           "busy_ms/frame=%.2f mzyklen/frame=%.2f\n",
+                           g_gsp_guest_frames, nf,
+                           (unsigned long long)(busy / 1000u),
+                           (unsigned long long)(idle / 1000u),
+                           (unsigned long long)((t1 - t_win) / 1000u),
+                           nf ? (double)busy / 1000.0 / nf : 0.0,
+                           nf ? (double)cyc_acc / 1e6 / nf : 0.0);
+                    fflush(stdout);
+                    busy = idle = 0;
+                    cyc_acc = 0;
+                    t_win = t1;
+                    g_win0 = g_gsp_guest_frames;
+                }
+            }
+        }
         AcquireSRWLockExclusive(&g_gxq_srw);
         g_gxq_tail++;
         WakeAllConditionVariable(&g_gxq_space);
@@ -319,6 +398,7 @@ static void gx_run_inline(ArmCpu *c, const uint32_t w[8]) {
         SleepConditionVariableSRW(&g_gxq_space, &g_gxq_srw, INFINITE, 0);
     g_gxq[g_gxq_head % GXQ_N] = op;
     g_gxq_head++;
+    ft_ev(FT_ENQ, op.w[0] & 0xFFu);
     WakeConditionVariable(&g_gxq_cv);
     ReleaseSRWLockExclusive(&g_gxq_srw);
     /* Deterministisch: der Befehl ist fertig, bevor der Gast weiterlaeuft
@@ -4118,6 +4198,7 @@ static void gsp_wr32(ArmCpu *c, uint32_t off, uint32_t v) {
  * mehr eingereiht, sondern als "missed" gezaehlt; andere Interrupts setzen
  * ab 0x34 den Fehlercode. */
 static void gsp_signal_interrupt(int id) {
+    ft_ev(FT_IRQ, (uint32_t)id);
     ArmCpu *c = g_cpu;
     int tid = g_gsp_thread_id;
     uint32_t base;
@@ -4218,6 +4299,7 @@ static void gsp_vblank_fb_update(ArmCpu *c, int tid) {
     gsp_fb_latch_locked(1);
     ReleaseSRWLockExclusive(&g_gsp_fb_srw);
     if (guest_updated) g_gsp_guest_frames++;
+    ft_ev(FT_VBL, (uint32_t)guest_updated);
 }
 
 
@@ -5826,6 +5908,12 @@ void hle_init(ArmCpu *c, const char *romfs_dir) {
     g_ystat = getenv("HLE_YSTAT") != NULL;
     g_wstat = getenv("HLE_WSTAT") != NULL;
     g_gtime = getenv("HLE_GTIME") != NULL;
+    g_gxstat = getenv("HLE_GXSTAT") != NULL;
+    g_ft_path = getenv("HLE_FTRACE");
+    if (g_ft_path && *g_ft_path) {
+        g_ft = (FtEv *)calloc(FT_N, sizeof(FtEv));
+        if (g_ft) atexit(ft_dump);
+    }
     {
         const char *dd = getenv("HLE_Y2R_DUMP");
         if (dd != NULL && dd[0] != '\0') {

@@ -497,7 +497,24 @@ Hardware-Pfad zusaetzlich `texup`/`texdec_ms` und alle 5 s eine Zeile
 `[texcache]` mit Uploads/s, Teil-Uploads (`teil=`, nur geaenderte
 Kachelzeilen) und Dekodierzeit; alle 20 000 Draws eine Zeile
 `[vshade]`: Draw-Positionen, davon gerechnete eindeutige Vertices und wie
-viele davon parallel liefen),
+viele davon parallel liefen, `vs_ms` Wandzeit des Vertex-Shadings im
+GX-Worker und `warten_ms` davon auf den Raster-Pool, alles kumuliert;
+Achtung: die Zeitmessung je Draw/Dreieck kostet selbst spuerbar, fps mit
+`HLE_GTIME` nicht vergleichen),
+`HLE_GXSTAT=1` (alle 5 s `[gxstat]`: Gast-Frames, Wandzeit des GX-Workers in
+GX-Befehlen und dazwischen, je Gast-Frame die Befehlszeit und die
+CPU-Zyklen des Worker-Threads (`QueryThreadCycleTime`). Gemessen nur je
+GX-Befehl, praktisch ohne eigene Kosten; die Zyklen haengen kaum an
+fremder Last und eignen sich fuer A/B-Vergleiche von CPU-Optimierungen),
+`HLE_FTRACE=<datei>` (Zeitleiste im Speicher, beim Beenden als Text
+`<qpc> <art> <arg>` nach `<datei>`, erste Zeile `freq <qpc-Frequenz>`; Arten:
+1 Threadzustand (`arg` = Scheduler-Index << 8 | Zustand wie `ST_*` in
+hle.c), 2 GX-Befehl eingereiht, 3/4 GX-Befehl Anfang/Ende (`arg` =
+Befehls-Id 0 DMA, 1 Liste, 2 Fill, 3 Transfer, 4 Copy), 5 GSP-Interrupt
+zugestellt (Id), 6 VBlank (`arg` 1 = neues Gast-Bild). Ring mit 2^21
+Eintraegen (die letzten ~1-2 min). Zeigt z. B., welcher Teil eines
+Gast-Frames im GX-Worker liegt und wie knapp die Arbeit vor dem VBlank
+fertig wird; siehe docs/GAME_NOTES.md "Performance 3D-Dialog"),
 `HLE_RASTER_THREADS=<n>` (Worker-Threads fuer das parallele Rasterisieren
 grosser Dreiecke und das Vertex-Shading grosser Draws; Standard 3, `0` =
 seriell und pixelgleich).
@@ -582,7 +599,8 @@ Draw jeden Index nur einmal und verteilt grosse Draws auf den Raster-Pool); nich
 Zustaende (W-Buffer, prozedurale Textur, Cube-/Shadow-/Projection-Texturen)
 fallen je Draw auf den Software-Pfad zurueck. `HLE_GTIME=1` meldet alle 5 s
 zusaetzlich `[hwtime]` (Listen, Draws, D3D-Batches, Flush-/Wartezeit,
-Ueberlappungs-Umbrueche).
+Ueberlappungs-Umbrueche, `ziel_laden` = Laden eines Ziels aus dem Gast
+(Anzahl/ms), `behalten` = Zielwechsel ohne Laden aus dem Zielcache).
 
 ## Referenz
 
