@@ -599,7 +599,8 @@ Draw jeden Index nur einmal und verteilt grosse Draws auf den Raster-Pool); nich
 Zustaende (W-Buffer, prozedurale Textur, Cube-/Shadow-/Projection-Texturen)
 fallen je Draw auf den Software-Pfad zurueck. `HLE_GTIME=1` meldet alle 5 s
 zusaetzlich `[hwtime]` (Listen, Draws, D3D-Batches, Flush-/Wartezeit,
-Ueberlappungs-Umbrueche).
+Ueberlappungs-Umbrueche, `ziel_laden` = Laden eines Ziels aus dem Gast
+(Anzahl/ms), `behalten` = Zielwechsel ohne Laden aus dem Zielcache).
 
 ## Referenz
 

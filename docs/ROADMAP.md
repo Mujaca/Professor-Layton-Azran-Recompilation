@@ -124,6 +124,14 @@ Ab M4 sind Bildvergleiche zulässig, vorher nicht.
    Vorgehen: erst profilieren (`[hwtime]`, Host-Profiler), dann je Ursache
    ein Experiment; Bildvergleich (M9-Werte) darf sich nicht verschlechtern.
    Zielwerte legt der Mensch fest.
+   Stand 2026-11-30 (Branch perf): Ursache ist die serielle GX-Arbeit je
+   Gast-Frame (~34-38 ms > 33,3 ms -> 3 statt 2 VBlanks), nicht die GPU.
+   Behoben: Clipping-Schnellweg, Zielcache, Kachel-Schnellwege beim
+   Laden/Rueckschreiben, keine Oberflaechen-Pflege fuer Zwischenziele;
+   GX-Zeit je Gast-Frame (deterministisch) Skala 3 ~37 -> 28,1 ms,
+   Skala 1 27,2 ms. Native Bilder bitgleich (froenborg 89/89 bei Skala 1
+   und 3, hd-Bilder ebenso). Details/Messungen: docs/GAME_NOTES.md
+   "Performance 3D-Dialog".
 9. **Texturfilter der internen Aufloesung** (in master, 2026-11-27): `--texture-filter none|linear|xbrz` / `[display]
    texture_filter`, Standard `none`; nur Anzeige, native Bilder bitgleich
    (froenborg 89/89 bei Skala 1 und Skala 3 mit xbrz). Details und

@@ -536,6 +536,53 @@ Compilers (zig cc nativ: 147 vfmadd in gpu.c).
   ungefiltertes Sampling vorab mit konstanten Einheiten (kein Gewinn,
   Uebersetzen 14 s).
 
+## Performance 3D-Dialog (Arbeitspaket 8, 2026-11-30, Branch perf)
+
+**Befund: die serielle GX-Arbeit je Gast-Frame entscheidet, nicht die GPU.**
+
+* Zeitleiste (`HLE_FTRACE`, Echtzeit, Dialog Froenborg): Der Render-Thread
+  (Scheduler-Index 6) reicht je Gast-Frame ~8 Kommandolisten einzeln ein
+  und wartet jeweils auf P3D; der GX-Worker arbeitet sie ohne Luecke ab.
+  Je Gast-Frame zwei Durchgaenge aus [Figuren-Zwischenziel ~10 ms,
+  Bildschirm ~5-7 ms, DisplayTransfer 0,5 ms]. master Skala 1: Ende nach
+  ~34-36 ms, Skala 3: ~37,6 ms - also knapp nach dem zweiten VBlank
+  (33,3 ms), das Bild kommt erst am dritten: 20 statt 30 Gast-fps. Die
+  Rate springt deshalb zwischen 20 und 30 (Skala 1 schwankte zwischen
+  21 und 26 Gast-fps je Lauf).
+* GPU-Auslastung im Dialog (nvidia-smi) nur 36-42 % (Skala 3). Gast-CPU
+  kaum beteiligt (Hauptthread 89 % im Arbiter, Render-Thread wartet).
+* Profil GX-Worker (Sampler mit Modulzuordnung, Skala 3, master): aktiv
+  54 %, davon `p_shader_run` 7 %, `p_clip_edge` 6 %, `hw_begin_draw` 5 %,
+  `p_emit_tri`/`p_raster_tri` 5 %, `cov_mark`+`cov_row_span` 8 %,
+  `hw_flush_to_guest` 4 %, `depth_from_guest` 3 %, CPU-DisplayTransfer 2 %,
+  Treiber 2-3 %; der Rest wartet (Rueckschreiben, Raster-Pool, Leerlauf).
+* `HLE_GTIME` misst je Draw/Dreieck mit QPC und kostet dabei selbst bis
+  zu ~20 % (Skala 1: 21 statt 26 Gast-fps) - fps nie mit `HLE_GTIME`
+  vergleichen. Fuer A/B: `HLE_GXSTAT` (CPU-Zyklen des GX-Workers je
+  Gast-Frame, unempfindlich gegen fremde Last) und deterministische Laeufe
+  (Gast wartet jeden GX-Befehl ab, Rate ohne VBlank-Raster). Waehrend der
+  Messungen lief zeitweise ein zweiter port.exe (anderer Worktree):
+  Wandzeit-Raten schwankten bis 30 %, daher je Variante mehrere Laeufe.
+
+Experimente (deterministisch, froenborg bis g5400, Dialog ab g4500; GX =
+Befehlszeit bzw. Worker-Zyklen je Gast-Frame, `HLE_GXSTAT`):
+
+| Hypothese / Variante | Ergebnis | Entscheidung |
+|---|---|---|
+| Map beim Rueckschreiben wartet auf den internen Durchgang: diesen in einen Deferred Context, Ausfuehrung erst hinter der Rueckschreibkopie | 22,3 statt 25,3 Gast-fps (je 3 Laeufe), `warten` stieg | verworfen (die GPU arbeitet die Kette trotzdem seriell ab; ExecuteCommandList + Zustand kosten) |
+| Interne Momentaufnahmen serialisieren die GPU (Experiment ohne, falsches Bild) | Echtzeit unveraendert 20 Gast-fps; GX -0,3 ms/Frame | nicht die Ursache |
+| Interner Durchgang ganz ohne Draws/Kopien (Experiment) | GX 28,2 -> 26,8 ms/Frame (Skala 3 nach den Fixes) | Restkosten der internen Aufloesung ~1,4 ms/Frame |
+| Clipping jedes Dreiecks gegen 7 Ebenen: Schnellweg fuer klar innen liegende Dreiecke | 116,9 -> 102,5 MZyklen/Frame | uebernommen (bitgleich) |
+| Zielwechsel legt alle D3D-Ziele neu an: Zielcache | 102,5 -> 101,9 MZyklen; `behalten=0` (MemoryFill loescht die Ziele je Halbbild) | uebernommen (spart Anlegen) |
+| Laden/Rueckschreiben pixelweise: Kachel-Schnellweg RGBA8/D16/D24S8; Oberflaechen-Pflege nur fuer Bildschirmziele (bisher bei Skala 3 je Laden des Figurenziels Farb-, Tiefen- und 8 Stencil-Durchgaenge in 1536x2400 plus Hashes) | GX 30,4 -> 28,2 ms/Frame (Skala 3) | uebernommen (bitgleich, hd-Bilder auch) |
+| Raster-Pool-Uebergabe mit aktivem Warten statt Ereignis (Weckzeit) | GX 28,1 -> 28,0 ms/Frame, mehr CPU | verworfen |
+
+Ergebnis deterministisch (Dialog, GX-Befehlszeit je Gast-Frame): Skala 1
+27,2 ms, Skala 3 28,1 ms (master Skala 3: 34-39 ms). Die interne
+Aufloesung kostet damit noch ~1 ms je Gast-Frame; die Grundlast (~27 ms
+Vertex-Shading, Clipping, Ueberlappungspruefung, D3D-Aufrufe, Laden und
+Rueckschreiben der Ziele) liegt knapp unter der 33-ms-Schwelle.
+
 ## Daily Puzzle / SpotPass-Download (2026-11-27, Branch boss-service)
 
 Weg: Titel -> Bonuses (Slot waehlen) -> Daily Puzzle -> Begruessung

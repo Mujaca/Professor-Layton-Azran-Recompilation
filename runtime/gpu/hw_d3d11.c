@@ -377,6 +377,7 @@ static void pend_flush(void);
 /* Diagnose (HLE_GTIME): Wandzeit je Abschnitt des HW-Pfads. */
 static unsigned long long g_dg_flush_us, g_dg_wait_us, g_dg_begin_us, g_dg_tri_us;
 static unsigned long long g_dg_hash_us, g_dg_lists, g_dg_ovl, g_dg_trk;
+static unsigned long long g_dg_load_us, g_dg_loads;   /* create_targets */
 
 static unsigned long long hw_now_us(void)
 {
@@ -1243,11 +1244,45 @@ static DXGI_FORMAT depth_dxgi(uint32_t fmt) {
 /* Gast-Tiefen-/Stencilpuffer (PICA-Kachelung) in die Staging-Flaeche des
  * D3D-Tiefenziels dekodieren (bzw. zurueck). Byteordnung wie p_depth_get/
  * p_depth_set: D16=2 Byte, D24=3 Byte, D24S8=4 Byte (Stencil im 4. Byte). */
+/* Schnellweg (Arbeitspaket 8) fuer ganz adressierbare Puffer mit
+ * 8er-Kantenlaengen: je 8er-Kachelzeile liegen die Pixel bei festen
+ * Morton-Offsets (tile_xlut). Ergebnis bitgleich zur allgemeinen Schleife
+ * mit p_morton_offset; Formate, die nur umsortiert werden (RGBA8 mit
+ * Byte-Tausch, D16, D24S8), laufen darueber. */
+static const uint32_t tile_xlut[8] = {0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15};
+static const uint32_t tile_ylut[8] = {0x00, 0x02, 0x08, 0x0A, 0x20, 0x22, 0x28, 0x2A};
+static int tile_fast_ok(const unsigned char *mem, int w, int h, uint32_t bpp, uint32_t size)
+{
+    return mem != NULL && w > 0 && h > 0 && (w & 7) == 0 && (h & 7) == 0 &&
+           (uint64_t)w * (uint64_t)h * bpp <= size;
+}
+/* Gastadresse der Pixelzeile yp (Zeile y' = h-1-y), Kachel-Spalte 0. */
+static size_t tile_row_off(uint32_t yp, uint32_t w, uint32_t bpp)
+{
+    return ((size_t)(yp & ~7u) * w + tile_ylut[yp & 7u]) * bpp;
+}
+
 static void depth_from_guest(const HwDrawState *st, unsigned char *base,
                              uint32_t pitch, int w, int h) {
     uint32_t bpp = depth_bpp(st->depth_format);
     uint32_t maxv = (1u << depth_bits(st->depth_format)) - 1u;
     int x, y;
+    if ((st->depth_format == 3u || st->depth_format == 0u) &&
+        tile_fast_ok(st->depth_mem, w, h, bpp, st->depth_size)) {
+        /* D24S8: Gastwort z | s << 24 == D24_UNORM_S8_UINT; D16 1:1. */
+        for (y = 0; y < h; y++) {
+            uint32_t yp = (uint32_t)h - 1u - (uint32_t)y;
+            const unsigned char *src = st->depth_mem + tile_row_off(yp, (uint32_t)w, bpp);
+            unsigned char *row = base + (size_t)y * pitch;
+            int tx, k;
+            for (tx = 0; tx < w; tx += 8) {
+                const unsigned char *tile = src + (size_t)tx * 8u * bpp;
+                for (k = 0; k < 8; k++)
+                    memcpy(row + (size_t)(tx + k) * bpp, tile + tile_xlut[k] * bpp, bpp);
+            }
+        }
+        return;
+    }
     for (y = 0; y < h; y++) {
         uint32_t yp = (uint32_t)h - 1u - (uint32_t)y;
         unsigned char *row = base + (size_t)y * pitch;
@@ -1283,6 +1318,23 @@ static void depth_to_guest(const HwDrawState *st, const unsigned char *base,
     uint32_t bpp = depth_bpp(st->depth_format);
     int x, y;
     if (st->depth_mem == NULL) return;
+    if ((st->depth_format == 3u || st->depth_format == 0u) &&
+        tile_fast_ok(st->depth_mem, w, h, bpp, st->depth_size)) {
+        /* Umkehrung des Schnellwegs in depth_from_guest (bitgleich zur
+           Schleife unten: z und s landen byteweise an denselben Stellen). */
+        for (y = 0; y < h; y++) {
+            uint32_t yp = (uint32_t)h - 1u - (uint32_t)y;
+            unsigned char *dst = st->depth_mem + tile_row_off(yp, (uint32_t)w, bpp);
+            const unsigned char *row = base + (size_t)y * pitch;
+            int tx, k;
+            for (tx = 0; tx < w; tx += 8) {
+                unsigned char *tile = dst + (size_t)tx * 8u * bpp;
+                for (k = 0; k < 8; k++)
+                    memcpy(tile + tile_xlut[k] * bpp, row + (size_t)(tx + k) * bpp, bpp);
+            }
+        }
+        return;
+    }
     for (y = 0; y < h; y++) {
         uint32_t yp = (uint32_t)h - 1u - (uint32_t)y;
         const unsigned char *row = base + (size_t)y * pitch;
@@ -1456,6 +1508,148 @@ static void release_targets(void) {
     g_target_w = g_target_h = 0;
 }
 
+/* ---- Zielcache (Arbeitspaket 8) ----------------------------------------
+ * Wechselt das Spiel zwischen Zielen (im 3D-Dialog je Halbbild: Figuren-
+ * Zwischenziel 512x800 <-> Bildschirm), legte create_targets bisher alle
+ * D3D-Ressourcen neu an und dekodierte Farbe und Tiefe vollstaendig aus dem
+ * Gast. Jetzt bleiben die zuletzt benutzten Ziele samt Schattenkopie der
+ * Gastbytes (wie fuer hw_list_begin) erhalten. Beim Zurueckwechseln:
+ *   - Gastbytes gleich der Schattenkopie und GPU-Inhalt == Gast (nach dem
+ *     Rueckschreiben, nichts verworfen): weiterrendern ohne Laden;
+ *   - sonst die vorhandenen Texturen neu aus dem Gast fuellen.
+ * Weiterrendern ist bitgleich zum Neuladen, weil der Rueckweg verlustfrei
+ * ist: Farbe nur RGBA8 (UNORM8 <-> Gastbytes 1:1), Tiefe D16/D24S8 als
+ * UNORM bzw. D24 als D32_FLOAT mit z/2^24 (der Shader schreibt genau diese
+ * quantisierten Werte, depth_to_guest/depth_from_guest sind invers). Andere
+ * Farbformate und Ziele ohne Tiefenpuffer werden immer neu geladen.
+ * Im 3D-Dialog greift das Behalten nicht (das Spiel loescht beide Ziele vor
+ * jedem Zeichnen per MemoryFill); dort spart der Cache das Anlegen der
+ * D3D-Ressourcen bei jedem Wechsel. */
+typedef struct {
+    int used;
+    HwDrawState st;                 /* Zielfelder (same_target) */
+    int scale;
+    int content_ok;                 /* GPU-Inhalt == Schattenkopie */
+    unsigned long long last_use;
+    ID3D11Texture2D *color_tex, *color_shadow, *color_stage, *depth_tex, *depth_stage;
+    ID3D11RenderTargetView *color_rtv;
+    ID3D11ShaderResourceView *color_srv, *color_shadow_srv, *depth_srv, *stencil_srv;
+    ID3D11DepthStencilView *dsv;
+    unsigned char *sh_color, *sh_depth;
+    uint32_t sh_color_cap, sh_depth_cap, sh_color_len, sh_depth_len;
+    int sh_valid;
+} HwTgt;
+#define HW_TGT_N 4
+static HwTgt g_tgt[HW_TGT_N];
+static unsigned long long g_tgt_clock;
+static int g_tgt_reused;                    /* letztes create_targets ohne Laden */
+static unsigned long long g_tgt_kept;       /* Diagnose: Wechsel ohne Laden */
+
+static void tgt_release(HwTgt *t)
+{
+#define TREL(p, T) if (t->p) { T##_Release(t->p); t->p = NULL; }
+    TREL(color_srv, ID3D11ShaderResourceView);
+    TREL(depth_srv, ID3D11ShaderResourceView);
+    TREL(stencil_srv, ID3D11ShaderResourceView);
+    TREL(color_stage, ID3D11Texture2D);
+    TREL(color_shadow_srv, ID3D11ShaderResourceView);
+    TREL(color_shadow, ID3D11Texture2D);
+    TREL(color_rtv, ID3D11RenderTargetView);
+    TREL(color_tex, ID3D11Texture2D);
+    TREL(depth_stage, ID3D11Texture2D);
+    TREL(dsv, ID3D11DepthStencilView);
+    TREL(depth_tex, ID3D11Texture2D);
+#undef TREL
+    free(t->sh_color);
+    free(t->sh_depth);
+    memset(t, 0, sizeof(*t));
+}
+
+static void tgt_release_all(void)
+{
+    int i;
+    for (i = 0; i < HW_TGT_N; i++) tgt_release(&g_tgt[i]);
+}
+
+/* Aktuelles Ziel (Globale) in einen Cache-Platz legen. */
+static void tgt_park(void)
+{
+    HwTgt *t = NULL;
+    int i;
+    if (g_color_tex == NULL || g_target_w <= 0) {
+        release_targets();
+        return;
+    }
+    for (i = 0; i < HW_TGT_N; i++)
+        if (!g_tgt[i].used) { t = &g_tgt[i]; break; }
+    if (t == NULL) {
+        t = &g_tgt[0];
+        for (i = 1; i < HW_TGT_N; i++)
+            if (g_tgt[i].last_use < t->last_use) t = &g_tgt[i];
+        tgt_release(t);
+    }
+    t->used = 1;
+    t->st = g_state;
+    t->scale = g_scale;
+    t->content_ok = g_sh_valid && !g_rendered && !g_guest_dirty &&
+                    g_state.color_format == 0u && g_state.color_mem != NULL &&
+                    g_state.depth_mem != NULL && g_sh_color_len != 0u && g_sh_depth_len != 0u;
+    t->last_use = ++g_tgt_clock;
+    t->color_tex = g_color_tex; t->color_rtv = g_color_rtv; t->color_srv = g_color_srv;
+    t->color_shadow = g_color_shadow; t->color_shadow_srv = g_color_shadow_srv;
+    t->color_stage = g_color_stage;
+    t->depth_tex = g_depth_dsv_tex; t->dsv = g_dsv; t->depth_srv = g_depth_srv;
+    t->stencil_srv = g_stencil_srv; t->depth_stage = g_depth_stage;
+    t->sh_color = g_sh_color; t->sh_depth = g_sh_depth;
+    t->sh_color_cap = g_sh_color_cap; t->sh_depth_cap = g_sh_depth_cap;
+    t->sh_color_len = g_sh_color_len; t->sh_depth_len = g_sh_depth_len;
+    t->sh_valid = g_sh_valid;
+    g_color_tex = NULL; g_color_rtv = NULL; g_color_srv = NULL;
+    g_color_shadow = NULL; g_color_shadow_srv = NULL; g_color_stage = NULL;
+    g_depth_dsv_tex = NULL; g_dsv = NULL; g_depth_srv = NULL; g_stencil_srv = NULL;
+    g_depth_stage = NULL;
+    g_sh_color = NULL; g_sh_depth = NULL;
+    g_sh_color_cap = g_sh_depth_cap = 0;
+    shadow_invalidate();
+    g_cur_surf = NULL;
+    g_target_w = g_target_h = 0;
+}
+
+/* Cache-Platz fuer st in die Globalen holen; Rueckgabe 1 = ohne Laden
+ * weiterrendern (Gastbytes unveraendert seit dem Rueckschreiben). */
+static int tgt_take(const HwDrawState *st, int *found)
+{
+    HwTgt *t = NULL;
+    int i, same;
+    *found = 0;
+    for (i = 0; i < HW_TGT_N; i++)
+        if (g_tgt[i].used && g_tgt[i].scale == g_scale && same_target(&g_tgt[i].st, st)) {
+            t = &g_tgt[i];
+            break;
+        }
+    if (t == NULL) return 0;
+    *found = 1;
+    same = t->content_ok && t->sh_valid &&
+           memcmp(st->color_mem, t->sh_color, t->sh_color_len) == 0 &&
+           memcmp(st->depth_mem, t->sh_depth, t->sh_depth_len) == 0;
+    g_color_tex = t->color_tex; g_color_rtv = t->color_rtv; g_color_srv = t->color_srv;
+    g_color_shadow = t->color_shadow; g_color_shadow_srv = t->color_shadow_srv;
+    g_color_stage = t->color_stage;
+    g_depth_dsv_tex = t->depth_tex; g_dsv = t->dsv; g_depth_srv = t->depth_srv;
+    g_stencil_srv = t->stencil_srv; g_depth_stage = t->depth_stage;
+    g_sh_color = t->sh_color; g_sh_depth = t->sh_depth;
+    g_sh_color_cap = t->sh_color_cap; g_sh_depth_cap = t->sh_depth_cap;
+    if (same) {
+        g_sh_color_len = t->sh_color_len;
+        g_sh_depth_len = t->sh_depth_len;
+        g_sh_valid = 1;
+    } else {
+        shadow_invalidate();
+    }
+    memset(t, 0, sizeof(*t));       /* Ressourcen gehoeren jetzt den Globalen */
+    return same;
+}
+
 static int create_targets(const HwDrawState *st) {
     D3D11_TEXTURE2D_DESC td;
     D3D11_RENDER_TARGET_VIEW_DESC rd;
@@ -1464,11 +1658,14 @@ static int create_targets(const HwDrawState *st) {
     int w = (int)st->color_width, h = (int)st->color_height;
     unsigned char *stage;
     uint32_t bpp = fmt_bpp(st->color_format);
-    int x, y;
+    int x, y, found = 0, keep;
     DXGI_FORMAT dfmt = depth_dxgi(st->depth_format);
 
-    release_targets();
+    g_tgt_reused = 0;
+    tgt_park();
     if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return 0;
+    keep = tgt_take(st, &found);
+    if (found) goto upload;
 
     memset(&td, 0, sizeof(td));
     td.Width = (UINT)w;
@@ -1504,27 +1701,6 @@ static int create_targets(const HwDrawState *st) {
                 g_dev, (ID3D11Resource *)g_color_shadow, &sv, &g_color_shadow_srv)))
             return 0;
     }
-
-    /* Gastinhalt in eine lineare RGBA8-Flaeche dekodieren (PICA-Kachelung). */
-    stage = (unsigned char *)calloc((size_t)w * h * 4u, 1);
-    if (!stage) return 0;
-    if (st->color_mem != NULL) {
-        for (y = 0; y < h; y++) {
-            uint32_t yp = (uint32_t)h - 1u - (uint32_t)y;
-            unsigned char *row = stage + (size_t)y * (size_t)w * 4u;
-            for (x = 0; x < w; x++) {
-                uint32_t off = p_morton_offset((uint32_t)x, yp, bpp) +
-                               (yp & ~7u) * (uint32_t)w * bpp;
-                unsigned char px[4];
-                if ((size_t)off + bpp > st->color_size) continue;
-                color_decode(st->color_mem + off, st->color_format, px);
-                memcpy(row + x * 4, px, 4);
-            }
-        }
-    }
-    ID3D11DeviceContext_UpdateSubresource(g_ctx, (ID3D11Resource *)g_color_tex, 0, NULL,
-                                          stage, (UINT)w * 4u, 0);
-    free(stage);
 
     /* Tiefen-/Stencilziel im Gastformat (D16/D24/D24S8) plus Staging fuer
        Laden und Rueckschreiben. */
@@ -1570,12 +1746,6 @@ static int create_targets(const HwDrawState *st) {
     td.BindFlags = 0;
     td.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
     if (FAILED(ID3D11Device_CreateTexture2D(g_dev, &td, NULL, &g_depth_stage))) return 0;
-    if (FAILED(ID3D11DeviceContext_Map(g_ctx, (ID3D11Resource *)g_depth_stage, 0,
-                                       D3D11_MAP_WRITE, 0, &map))) return 0;
-    depth_from_guest(st, (unsigned char *)map.pData, map.RowPitch, w, h);
-    ID3D11DeviceContext_Unmap(g_ctx, (ID3D11Resource *)g_depth_stage, 0);
-    ID3D11DeviceContext_CopyResource(g_ctx, (ID3D11Resource *)g_depth_dsv_tex,
-                                     (ID3D11Resource *)g_depth_stage);
 
     /* Staging-Textur fuer den Farb-Rueckweg. */
     memset(&td, 0, sizeof(td));
@@ -1586,9 +1756,58 @@ static int create_targets(const HwDrawState *st) {
     td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     if (FAILED(ID3D11Device_CreateTexture2D(g_dev, &td, NULL, &g_color_stage))) return 0;
 
+upload:
+    if (keep) {
+        g_tgt_kept++;
+    } else {
+        /* Gastinhalt in eine lineare RGBA8-Flaeche dekodieren (PICA-Kachelung). */
+        stage = (unsigned char *)calloc((size_t)w * h * 4u, 1);
+        if (!stage) return 0;
+        if (st->color_format == 0u && tile_fast_ok(st->color_mem, w, h, 4u, st->color_size)) {
+            /* RGBA8 (Gast A,B,G,R): Byte-Tausch wie color_decode Format 0 */
+            for (y = 0; y < h; y++) {
+                uint32_t yp = (uint32_t)h - 1u - (uint32_t)y;
+                const unsigned char *src = st->color_mem + tile_row_off(yp, (uint32_t)w, 4u);
+                uint32_t *row = (uint32_t *)(stage + (size_t)y * (size_t)w * 4u);
+                int tx, k;
+                for (tx = 0; tx < w; tx += 8) {
+                    const unsigned char *tile = src + (size_t)tx * 32u;
+                    for (k = 0; k < 8; k++) {
+                        uint32_t v;
+                        memcpy(&v, tile + tile_xlut[k] * 4u, 4);
+                        row[tx + k] = (v >> 24) | ((v >> 8) & 0xFF00u) |
+                                      ((v << 8) & 0xFF0000u) | (v << 24);
+                    }
+                }
+            }
+        } else if (st->color_mem != NULL) {
+            for (y = 0; y < h; y++) {
+                uint32_t yp = (uint32_t)h - 1u - (uint32_t)y;
+                unsigned char *row = stage + (size_t)y * (size_t)w * 4u;
+                for (x = 0; x < w; x++) {
+                    uint32_t off = p_morton_offset((uint32_t)x, yp, bpp) +
+                                   (yp & ~7u) * (uint32_t)w * bpp;
+                    unsigned char px[4];
+                    if ((size_t)off + bpp > st->color_size) continue;
+                    color_decode(st->color_mem + off, st->color_format, px);
+                    memcpy(row + x * 4, px, 4);
+                }
+            }
+        }
+        ID3D11DeviceContext_UpdateSubresource(g_ctx, (ID3D11Resource *)g_color_tex, 0, NULL,
+                                              stage, (UINT)w * 4u, 0);
+        free(stage);
+        if (FAILED(ID3D11DeviceContext_Map(g_ctx, (ID3D11Resource *)g_depth_stage, 0,
+                                           D3D11_MAP_WRITE, 0, &map))) return 0;
+        depth_from_guest(st, (unsigned char *)map.pData, map.RowPitch, w, h);
+        ID3D11DeviceContext_Unmap(g_ctx, (ID3D11Resource *)g_depth_stage, 0);
+        ID3D11DeviceContext_CopyResource(g_ctx, (ID3D11Resource *)g_depth_dsv_tex,
+                                         (ID3D11Resource *)g_depth_stage);
+        g_target_loads++;
+    }
+    g_tgt_reused = keep;
     g_target_w = w;
     g_target_h = h;
-    g_target_loads++;
     g_guest_dirty = 0;
     g_rendered = 0;
     g_depth_dirty = 0;
@@ -1810,6 +2029,7 @@ void hw_shutdown(void) {
     g_texbind[0] = g_texbind[1] = g_texbind[2] = -1;
     if (g_tex_dummy) { ID3D11ShaderResourceView_Release(g_tex_dummy); g_tex_dummy = NULL; }
     release_targets();
+    tgt_release_all();
     surf_release_all();
     util_release();
     filt_release();
@@ -2667,10 +2887,37 @@ static void surf_attach(const HwDrawState *st)
         }
         sf->valid = 1;
     }
+    if (!sf->shown) {
+        /* Zwischenziel, das noch nie Quelle eines DisplayTransfers war
+           (z. B. die 3D-Figuren im Dialog): die Oberflaeche wird weder
+           gezeichnet (hr_active) noch gelesen (hw_display_transfer nimmt
+           beim ersten Mal den CPU-Weg und setzt shown). Kein Hash, kein
+           Vergroessern bzw. Kopieren (Arbeitspaket 8: bei Skala 3 kosteten
+           Farb-, Tiefen- und 8 Stencil-Durchgaenge in 1536x2400 je Laden). */
+        sf->cvalid = 0;
+        sf->dvalid = 0;
+        sf->last_use = ++g_surf_clock;
+        g_cur_surf = sf;
+        return;
+    }
     clen = surf_color_len(st, w, h);
     dlen = surf_depth_len(st, w, h);
-    if (clen) ch = fnv1a(st->color_mem, clen);
-    if (dlen) dh = fnv1a(st->depth_mem, dlen);
+    /* Hashes nur, wo sie gebraucht werden (Arbeitspaket 8): Hat der
+       Zielcache das Ziel ohne Laden uebernommen (g_tgt_reused), sind die
+       Gastbytes gleich denen beim letzten Rueckschreiben, und genau ueber
+       diese hat surf_after_flush chash/dhash gebildet. Tiefe vergleicht nur
+       die interne Aufloesung (s > 1). */
+    if (g_tgt_reused && sf->cvalid && clen != 0u && clen == sf->clen) {
+        ch = sf->chash;
+    } else if (clen) {
+        ch = fnv1a(st->color_mem, clen);
+    }
+    if (s > 1) {
+        if (g_tgt_reused && sf->dvalid && dlen != 0u && dlen == sf->dlen)
+            dh = sf->dhash;
+        else if (dlen)
+            dh = fnv1a(st->depth_mem, dlen);
+    }
     if (!(sf->cvalid && clen != 0u && clen == sf->clen && ch == sf->chash)) {
         if (s > 1) {
             uint32_t u[8] = {0};
@@ -2712,6 +2959,13 @@ static void surf_after_flush(int depth_written)
     HwSurf *sf = g_cur_surf;
     uint32_t clen, dlen;
     if (sf == NULL || !sf->valid) return;
+    if (!sf->shown) {               /* siehe surf_attach */
+        sf->hr_skipped = 0;
+        sf->cvalid = 0;
+        sf->dvalid = 0;
+        sf->last_use = ++g_surf_clock;
+        return;
+    }
     if (g_scale == 1)
         ID3D11DeviceContext_CopyResource(g_ctx, (ID3D11Resource *)sf->ctex,
                                          (ID3D11Resource *)g_color_tex);
@@ -3049,8 +3303,9 @@ void hw_display_transfer(const unsigned char *src, const unsigned char *dst,
         if (sf == NULL || t->last_use > sf->last_use) sf = t;
     }
     if (sf == NULL) goto cpu;
-    if (g_scale > 1 && !sf->shown) {
-        /* erstes Mal Bildschirmquelle: ab jetzt intern mitrendern */
+    if (!sf->shown) {
+        /* erstes Mal Bildschirmquelle: ab jetzt Oberflaeche pflegen (bei
+           Skala > 1 intern mitrendern) */
         sf->shown = 1;
         goto cpu;
     }
@@ -3140,6 +3395,10 @@ void hw_set_scale(int s)
         if (g_ready) {
             hw_sync_guest();
             surf_release_all();
+            /* Bindeflags der Ziele haengen an der Skala */
+            release_targets();
+            shadow_invalidate();
+            tgt_release_all();
         }
         g_scale = s;
     }
@@ -3499,10 +3758,15 @@ static int hw_begin_draw_impl(const HwDrawState *st) {
            geaendert; dann darf der alte GPU-Stand nicht zurueckgeschrieben
            werden, sondern wird verworfen und neu aus dem Gast geladen. */
         if (g_have_state && !g_guest_dirty && g_rendered) hw_flush_to_guest();
-        if (!create_targets(st)) {
-            g_have_state = 0;
-            g_rendered = 0;
-            return 0;
+        {
+            unsigned long long tl = tex_diag_on() ? hw_now_us() : 0ull;
+            int ok = create_targets(st);
+            if (tl) { g_dg_load_us += hw_now_us() - tl; g_dg_loads++; }
+            if (!ok) {
+                g_have_state = 0;
+                g_rendered = 0;
+                return 0;
+            }
         }
         new_target = 1;
     }
@@ -3513,7 +3777,7 @@ static int hw_begin_draw_impl(const HwDrawState *st) {
        die genau dieses Ziel ist, mit dem alten Cache-Stand. */
     g_state.tex_generation = gpu_pica_tex_generation();
     g_have_state = 1;
-    if (new_target) shadow_capture();
+    if (new_target && !g_tgt_reused) shadow_capture();
 
     bind_textures(&g_state);
 
@@ -3860,12 +4124,14 @@ static void hw_list_begin_l(void) {
             fflush(stdout);
             printf("[hwtime] listen=%llu draws=%llu batches=%llu flushes=%llu flush_ms=%llu "
                    "(warten %llu) begin_ms=%llu tri_ms=%llu hash_ms=%llu ovl=%llu/%llu "
-                   "sperre_ms=%llu\n",
+                   "sperre_ms=%llu ziel_laden=%llu/%llums behalten=%llu\n",
                    g_dg_lists - l0, g_draws - d0, g_batches - b0, g_flushes - f0,
                    (g_dg_flush_us - fl0) / 1000ull, (g_dg_wait_us - wt0) / 1000ull,
                    (g_dg_begin_us - bg0) / 1000ull, (g_dg_tri_us - tr0) / 1000ull,
                    (g_dg_hash_us - hs0) / 1000ull, g_dg_ovl - ov0, g_dg_trk - tk0,
-                   ((unsigned long long)g_lock_wait_us - lw0) / 1000ull);
+                   ((unsigned long long)g_lock_wait_us - lw0) / 1000ull,
+                   g_dg_loads, g_dg_load_us / 1000ull, g_tgt_kept);
+            g_dg_loads = 0; g_dg_load_us = 0; g_tgt_kept = 0;
             lw0 = (unsigned long long)g_lock_wait_us;
             fflush(stdout);
             l0 = g_dg_lists; d0 = g_draws; f0 = g_flushes; fl0 = g_dg_flush_us;

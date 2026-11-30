@@ -315,7 +315,11 @@ Aufloesung anzeigen, ohne dass sich irgendetwas Gastsichtbares aendert.
   DisplayTransfers (also Bildschirminhalt) waren; Zwischenziele wie die
   3D-Figuren im Dialog (Render-to-Texture, ohnehin nativ gesampelt)
   bleiben nativ. Gemessen im 3D-Dialog bei N = 2: 19,2-19,9 -> 21,6-23,6
-  Gast-fps.
+  Gast-fps. Seit Arbeitspaket 8 pflegt der Renderer die Oberflaeche solcher
+  Zwischenziele gar nicht (kein Vergroessern beim Laden, keine Hashes,
+  bei N = 1 keine Kopie); wird ein Ziel erstmals Quelle eines
+  DisplayTransfers, nimmt dieser Transfer einmal den CPU-Weg (bei N = 1
+  pixelgleich) und das Ziel wird ab dem naechsten Laden gepflegt.
 * **DisplayTransfer auf der GPU:** Nach dem unveraenderten CPU-Transfer
   rechnet `hw_display_transfer` denselben Transfer (Flip, 2x1/2x2-Mittelung,
   Formatquantisierung wie `p_display_transfer_run`) aus der Oberflaeche der
