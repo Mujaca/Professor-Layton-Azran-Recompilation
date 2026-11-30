@@ -30,8 +30,6 @@ static const GUID k_iid_dxgi_device =
     {0x54ec77fa, 0x1377, 0x44e6, {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}};
 static const GUID k_iid_dxgi_factory2 =
     {0x50c83a1c, 0xe072, 0x4c48, {0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0}};
-static const GUID k_iid_dxgi_surface1 =
-    {0x4ae63092, 0x6327, 0x4c1b, {0x80, 0xae, 0xbf, 0xe1, 0x2e, 0xa3, 0x2b, 0x86}};
 static const GUID k_iid_d3d11_texture2d =
     {0x6f15aaf2, 0xd208, 0x4e89, {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}};
 
@@ -50,6 +48,7 @@ static const char *k_hlsl_present =
     /* m.x: 0 = Kanvas abtasten (Fenster), 1 = Anzeigeflaeche (gedreht,
        m.y = rows*s, Ursprung m.zw), 2 = natives CPU-Bild (m.y = s) */
     "float4 QuadPS(V i) : SV_Target {\n"
+    "  if (m.x == 3u) return tsrc.Sample(samp, i.uv);\n"
     "  if (m.x == 0u) return float4(tsrc.Sample(samp, i.uv).rgb, 1);\n"
     "  int2 p = int2(i.pos.xy) - int2(m.zw);\n"
     "  if (m.x == 1u) return float4(tsrc.Load(int3((int)m.y - 1 - p.y, p.x, 0)).rgb, 1);\n"
@@ -61,7 +60,6 @@ typedef struct {
     IDXGISwapChain1 *sc;
     ID3D11RenderTargetView *rtv;
     int w, h;
-    int gdi;
 } HwpChain;
 
 static int g_on;
@@ -86,6 +84,20 @@ static int g_cw, g_ch, g_s;
 static int g_have_frame;
 static HwpChain g_chain[2];
 static unsigned long long g_n_gpu, g_n_cpu;
+
+/* Statuszeilen (--fps, --debug): per GDI in eine Speicher-Bitmap gezeichnet,
+ * nur wenn sich der Text aendert, und als Textur mit Alpha ueber das Bild
+ * gelegt. Frueher zeichnete GDI direkt in den Swapchain-Puffer (GetDC);
+ * das synchronisierte mit der GPU und hielt hw_lock je Bild ~12 ms, der
+ * GX-Worker wartete dann sekundenlang (Einbrueche auf 3-6 Gast-fps). */
+#define TXT_W 1024
+#define TXT_H 256
+static ID3D11Texture2D *g_txt;
+static ID3D11ShaderResourceView *g_txt_srv;
+static ID3D11BlendState *g_bs_alpha;
+static unsigned char *g_txt_rgba;       /* TXT_W x TXT_H RGBA */
+static char g_txt_key[2048];
+static int g_txt_w, g_txt_h, g_txt_dirty;
 
 typedef struct { float dst[4]; float src[4]; uint32_t m[4]; } PCb;
 
@@ -122,6 +134,11 @@ static int create_canvas(void)
     if (FAILED(ID3D11Device_CreateTexture2D(g_dev, &td, NULL, &g_upload))) return 0;
     if (FAILED(ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)g_upload, NULL,
                                                      &g_upload_srv))) return 0;
+    td.Width = TXT_W;
+    td.Height = TXT_H;
+    if (FAILED(ID3D11Device_CreateTexture2D(g_dev, &td, NULL, &g_txt))) return 0;
+    if (FAILED(ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)g_txt, NULL,
+                                                     &g_txt_srv))) return 0;
     return 1;
 }
 
@@ -186,6 +203,14 @@ int hwp_init(int canvas_w, int canvas_h)
     memset(&bl, 0, sizeof(bl));
     bl.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     if (FAILED(ID3D11Device_CreateBlendState(g_dev, &bl, &g_bs))) goto fail;
+    bl.RenderTarget[0].BlendEnable = TRUE;
+    bl.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    bl.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    bl.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    bl.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    bl.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+    bl.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    if (FAILED(ID3D11Device_CreateBlendState(g_dev, &bl, &g_bs_alpha))) goto fail;
     memset(&ds, 0, sizeof(ds));
     ds.DepthFunc = D3D11_COMPARISON_ALWAYS;
     ds.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
@@ -193,6 +218,8 @@ int hwp_init(int canvas_w, int canvas_h)
     if (!create_canvas()) goto fail;
     g_rgba = (unsigned char *)calloc((size_t)g_cw * (size_t)g_ch, 4);
     if (!g_rgba) goto fail;
+    g_txt_rgba = (unsigned char *)calloc((size_t)TXT_W * TXT_H, 4);
+    if (!g_txt_rgba) goto fail;
     g_on = 1;
     printf("[present] D3D11-Swapchain aktiv, interne Aufloesung %dx (%dx%d)\n", g_s,
            g_cw * g_s, g_ch * g_s);
@@ -228,6 +255,9 @@ void hwp_shutdown(void)
         REL(g_chain[i].sc);
         memset(&g_chain[i], 0, sizeof(g_chain[i]));
     }
+    REL(g_txt_srv);
+    REL(g_txt);
+    REL(g_bs_alpha);
     REL(g_upload_srv);
     REL(g_upload);
     REL(g_canvas_srv);
@@ -246,6 +276,10 @@ void hwp_shutdown(void)
     hw_unlock();
     free(g_rgba);
     g_rgba = NULL;
+    free(g_txt_rgba);
+    g_txt_rgba = NULL;
+    g_txt_key[0] = 0;
+    g_txt_w = g_txt_h = g_txt_dirty = 0;
     g_on = 0;
     g_have_frame = 0;
 }
@@ -388,12 +422,8 @@ static HwpChain *chain_for(HWND hwnd, int cw, int ch)
         d.Scaling = DXGI_SCALING_NONE;
         d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         d.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-        d.Flags = DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE;
-        c->gdi = 1;
         if (FAILED(IDXGIFactory2_CreateSwapChainForHwnd(g_fac, (IUnknown *)g_dev, hwnd, &d,
                                                          NULL, NULL, &c->sc))) {
-            d.Flags = 0;
-            c->gdi = 0;
             d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
             if (FAILED(IDXGIFactory2_CreateSwapChainForHwnd(g_fac, (IUnknown *)g_dev, hwnd,
                                                              &d, NULL, NULL, &c->sc))) {
@@ -408,8 +438,7 @@ static HwpChain *chain_for(HWND hwnd, int cw, int ch)
     } else if (c->w != cw || c->h != ch) {
         REL(c->rtv);
         if (FAILED(IDXGISwapChain1_ResizeBuffers(c->sc, 0, (UINT)cw, (UINT)ch,
-                                                 DXGI_FORMAT_UNKNOWN,
-                                                 c->gdi ? DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE : 0)))
+                                                 DXGI_FORMAT_UNKNOWN, 0)))
             return NULL;
         c->w = cw;
         c->h = ch;
@@ -427,6 +456,118 @@ static HwpChain *chain_for(HWND hwnd, int cw, int ch)
     return c;
 }
 
+/* Diagnose (HLE_GTIME): alle 5 s Zeit unter der Sperre in hwp_present,
+ * getrennt nach GDI-Statuszeilen und Present, plus laengster Einzelaufruf. */
+static int pd_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("HLE_GTIME"); on = e && *e && *e != '0'; }
+    return on;
+}
+
+static unsigned long long pd_now_us(void)
+{
+    static LARGE_INTEGER f;
+    LARGE_INTEGER c;
+    if (f.QuadPart == 0) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (unsigned long long)(c.QuadPart / f.QuadPart) * 1000000ull +
+           (unsigned long long)(c.QuadPart % f.QuadPart) * 1000000ull / (unsigned long long)f.QuadPart;
+}
+
+static void pd_report(unsigned long long held, unsigned long long pres)
+{
+    static unsigned long long t0, n, s_held, s_pres, mx;
+    unsigned long long now = pd_now_us();
+    if (t0 == 0ull) t0 = now;
+    n++; s_held += held; s_pres += pres;
+    if (held > mx) mx = held;
+    if (now - t0 >= 5000000ull) {
+        printf("[present] n=%llu sperre_ms=%llu present_ms=%llu max_ms=%llu\n",
+               n, s_held / 1000ull, s_pres / 1000ull, mx / 1000ull);
+        fflush(stdout);
+        t0 = now; n = s_held = s_pres = mx = 0ull;
+    }
+}
+
+/* Statuszeilen in g_txt_rgba zeichnen (Fenster-Thread, ohne hw_lock), nur
+ * wenn sich der Text geaendert hat. Systemschrift wie bisher, schwarzer
+ * Schatten 1 Pixel nach rechts unten. */
+static void txt_render(const char *const *lines, int nlines)
+{
+    char key[sizeof(g_txt_key)];
+    size_t k = 0;
+    int i, x, y, w = 0, h;
+    HDC dc;
+    HBITMAP bm;
+    HGDIOBJ old_bm, old_font;
+    BITMAPINFO bi;
+    uint32_t *px = NULL;
+    for (i = 0; i < nlines; i++) {
+        const char *l = lines[i] ? lines[i] : "";
+        size_t n = strlen(l);
+        if (k + n + 2 >= sizeof(key)) break;
+        memcpy(key + k, l, n);
+        k += n;
+        key[k++] = '\n';
+    }
+    key[k] = 0;
+    if (g_txt_rgba == NULL || strcmp(key, g_txt_key) == 0) return;
+    memcpy(g_txt_key, key, k + 1);
+    g_txt_w = 0;
+    h = nlines * 16 + 1;
+    if (h > TXT_H) h = TXT_H;
+    dc = CreateCompatibleDC(NULL);
+    if (dc == NULL) return;
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = TXT_W;
+    bi.bmiHeader.biHeight = -TXT_H;         /* von oben nach unten */
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&px, NULL, 0);
+    if (bm == NULL || px == NULL) {
+        if (bm) DeleteObject(bm);
+        DeleteDC(dc);
+        return;
+    }
+    old_bm = SelectObject(dc, bm);
+    old_font = SelectObject(dc, GetStockObject(SYSTEM_FONT));
+    memset(px, 0, (size_t)TXT_W * TXT_H * 4);
+    SetBkMode(dc, TRANSPARENT);
+    /* Schatten blau, Text rot markieren; danach in Weiss/Schwarz mit Alpha. */
+    SetTextColor(dc, RGB(0, 0, 255));
+    for (i = 0; i < nlines; i++)
+        if (lines[i]) TextOutA(dc, 1, 1 + i * 16, lines[i], (int)strlen(lines[i]));
+    SetTextColor(dc, RGB(255, 0, 0));
+    for (i = 0; i < nlines; i++) {
+        SIZE sz;
+        if (!lines[i]) continue;
+        TextOutA(dc, 0, i * 16, lines[i], (int)strlen(lines[i]));
+        if (GetTextExtentPoint32A(dc, lines[i], (int)strlen(lines[i]), &sz) && sz.cx + 1 > w)
+            w = sz.cx + 1;
+    }
+    GdiFlush();
+    for (y = 0; y < h; y++)
+        for (x = 0; x < TXT_W; x++) {
+            uint32_t p = px[(size_t)y * TXT_W + x];      /* BGRA */
+            unsigned char *d = g_txt_rgba + ((size_t)y * TXT_W + x) * 4;
+            unsigned char v = 0, a = 0;
+            if (((p >> 16) & 255u) >= 128u) { v = 255; a = 255; }
+            else if ((p & 255u) >= 128u) { v = 0; a = 255; }
+            d[0] = d[1] = d[2] = v;
+            d[3] = a;
+        }
+    SelectObject(dc, old_font);
+    SelectObject(dc, old_bm);
+    DeleteObject(bm);
+    DeleteDC(dc);
+    g_txt_w = w > TXT_W ? TXT_W : w;
+    g_txt_h = h;
+    g_txt_dirty = 1;
+}
+
 int hwp_present(void *hwnd, int cw, int ch, int dst_x, int dst_y, int dst_w, int dst_h,
                 int src_x, int src_y, int src_w, int src_h,
                 const char *const *lines, int nlines)
@@ -435,8 +576,11 @@ int hwp_present(void *hwnd, int cw, int ch, int dst_x, int dst_y, int dst_w, int
     HwpChain *c;
     PCb cb;
     int ok = 0;
+    unsigned long long t_lock = 0, t_pres = 0, t;
     if (!g_on || hwnd == NULL || cw <= 0 || ch <= 0) return 0;
+    if (nlines > 0) txt_render(lines, nlines);
     hw_lock();
+    if (pd_on()) t_lock = pd_now_us();
     c = chain_for((HWND)hwnd, cw, ch);
     if (c == NULL) goto out;
     dc_setup(c->rtv, cw, ch);
@@ -458,30 +602,38 @@ int hwp_present(void *hwnd, int cw, int ch, int dst_x, int dst_y, int dst_w, int
         ID3D11DeviceContext_PSSetShaderResources(g_dc, 0, 1, &g_canvas_srv);
         ID3D11DeviceContext_Draw(g_dc, 4, 0);
     }
-    dc_execute();
-    if (c->gdi && nlines > 0) {
-        IDXGISurface1 *surf = NULL;
-        if (SUCCEEDED(IDXGISwapChain1_GetBuffer(c->sc, 0, &k_iid_dxgi_surface1,
-                                                (void **)&surf))) {
-            HDC dc = NULL;
-            if (SUCCEEDED(IDXGISurface1_GetDC(surf, FALSE, &dc)) && dc) {
-                int i;
-                SetBkMode(dc, TRANSPARENT);
-                /* Schwarzer Schatten, damit der Text auch auf hellen
-                   Szenen lesbar bleibt. */
-                SetTextColor(dc, RGB(0, 0, 0));
-                for (i = 0; i < nlines; i++)
-                    if (lines[i]) TextOutA(dc, 9, 9 + i * 16, lines[i], (int)strlen(lines[i]));
-                SetTextColor(dc, RGB(255, 255, 255));
-                for (i = 0; i < nlines; i++)
-                    if (lines[i]) TextOutA(dc, 8, 8 + i * 16, lines[i], (int)strlen(lines[i]));
-                IDXGISurface1_ReleaseDC(surf, NULL);
+    if (nlines > 0 && g_txt_w > 0) {
+        if (g_txt_dirty) {
+            D3D11_MAPPED_SUBRESOURCE map;
+            int y;
+            if (SUCCEEDED(ID3D11DeviceContext_Map(g_dc, (ID3D11Resource *)g_txt, 0,
+                                                  D3D11_MAP_WRITE_DISCARD, 0, &map))) {
+                for (y = 0; y < g_txt_h; y++)
+                    memcpy((unsigned char *)map.pData + (size_t)y * map.RowPitch,
+                           g_txt_rgba + (size_t)y * TXT_W * 4, (size_t)TXT_W * 4);
+                ID3D11DeviceContext_Unmap(g_dc, (ID3D11Resource *)g_txt, 0);
             }
-            IDXGISurface1_Release(surf);
+            /* Zwei Fenster mit verschiedenen Zeilen zeichnen die Textur
+               je Present neu (txt_render vergleicht den Text). */
+            g_txt_dirty = 0;
         }
+        memset(&cb, 0, sizeof(cb));
+        ndc_rect(cb.dst, 8, 8, g_txt_w, g_txt_h, cw, ch);
+        cb.src[2] = (float)g_txt_w / (float)TXT_W;
+        cb.src[3] = (float)g_txt_h / (float)TXT_H;
+        cb.m[0] = 3u;
+        set_cb(&cb);
+        ID3D11DeviceContext_OMSetBlendState(g_dc, g_bs_alpha, NULL, 0xFFFFFFFFu);
+        ID3D11DeviceContext_PSSetSamplers(g_dc, 0, 1, &g_samp_point);
+        ID3D11DeviceContext_PSSetShaderResources(g_dc, 0, 1, &g_txt_srv);
+        ID3D11DeviceContext_Draw(g_dc, 4, 0);
     }
+    dc_execute();
+    t = pd_on() ? pd_now_us() : 0;
     ok = SUCCEEDED(IDXGISwapChain1_Present(c->sc, 0, 0));
+    if (pd_on()) t_pres = pd_now_us() - t;
 out:
+    if (pd_on() && t_lock) pd_report(pd_now_us() - t_lock, t_pres);
     hw_unlock();
     return ok;
 }

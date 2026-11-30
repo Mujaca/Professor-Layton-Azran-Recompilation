@@ -337,8 +337,12 @@ Aufloesung anzeigen, ohne dass sich irgendetwas Gastsichtbares aendert.
   Tearing im Fenster). Der Kanvas-Ausschnitt des Fensters wird
   seitenverhaeltnistreu skaliert (gleiche `win_fit_viewport`-Rechnung wie
   GDI, also auch gleiche Touch-Umrechnung): Vergroessern naechster Nachbar,
-  Verkleinern gegenueber der internen Aufloesung linear. Statuszeilen per
-  GDI auf dem Swapchain-Puffer. F11, `--split-screens` und Fenstergroessen
+  Verkleinern gegenueber der internen Aufloesung linear. Statuszeilen
+  (`--fps`, `--debug`) zeichnet GDI nur bei Textaenderung in eine
+  Speicher-Bitmap; sie liegen als Textur mit Alpha ueber dem Bild. (Frueher
+  GDI per `GetDC` direkt auf dem Swapchain-Puffer: das hielt `hw_lock` je
+  Bild ~12 ms, der GX-Worker wartete und das Spiel brach zeitweise auf 3-6
+  Gast-fps ein.) F11, `--split-screens` und Fenstergroessen
   wie oben.
 * **Threading:** Das Immediate Context gehoert dem GX-Worker. Die Anzeige
   zeichnet in einen Deferred Context und fuehrt die Befehlsliste unter

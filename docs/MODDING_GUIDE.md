@@ -221,7 +221,9 @@ Copy one into `mods/` to try it:
   magnifying glass on the top screen follows the mouse (no click needed),
   a left click on the top screen investigates, and the Windows pointer is
   hidden over the top screen while the mode is active; `Esc` leaves the
-  mode (it taps the magnifying-glass icon for you). Outside the mode
+  mode by tapping "Back to Map" for you. Outside the mode a left click on
+  the top screen taps the middle of the touch screen (to advance dialogs
+  without moving to the lower screen); otherwise
   nothing changes. It only *reads* the magnifier position and moves it by
   generating stylus slides, exactly like a player would.
 

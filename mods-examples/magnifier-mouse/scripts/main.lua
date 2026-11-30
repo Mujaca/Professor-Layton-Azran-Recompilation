@@ -11,10 +11,12 @@
 --     Antippen (untersuchen),
 --   * blendet den Windows-Zeiger nur waehrend des Modus ueber dem oberen
 --     Bildschirm aus,
---   * beendet den Modus mit ESC (tippt das Lupensymbol oben rechts auf dem
---     Touchscreen an, Touchscreen-Punkt 295,20).
--- Ausserhalb des Modus setzt der Mod keine Eingabe und laesst den Zeiger in
--- Ruhe. Er schreibt keinen Gastspeicher; er liest nur die Lupenposition.
+--   * tippt bei ESC "Back to Map" unten auf dem Touchscreen an
+--     (Touchscreen-Punkt 160,220; Raum verlassen),
+--   * macht ausserhalb des Modus aus einem Linksklick ueber dem oberen
+--     Bildschirm ein Antippen der Touchscreen-Mitte (Dialoge weiter).
+-- Ausserhalb des Modus setzt der Mod nur bei einem Klick oben eine Eingabe
+-- und laesst den Zeiger in Ruhe. Er schreibt keinen Gastspeicher; er liest nur die Lupenposition.
 --
 -- Spieladressen (nur hier, EUR-Fassung; Befund in docs/MODDING.md,
 -- "Beispiel-Mod Lupe"):
@@ -92,8 +94,9 @@ local hold, at_target, tap_left = 0, 0, 0
 local last_frame = -1
 local was_down, pending_tap = false, false
 local esc_was, pending_exit = false, false
+local out_tap = 0                   -- VBlanks Antippen ausserhalb des Modus
 local tap_x, tap_y = 160, 120
-local EXIT_X, EXIT_Y = 295, 20      -- Lupensymbol auf dem Touchscreen
+local EXIT_X, EXIT_Y = 160, 220     -- "Back to Map" auf dem Touchscreen
 local active_before = false
 
 local function release()
@@ -112,11 +115,23 @@ on_frame(function(frame)
       state, lift, pending_tap, pending_exit = "idle", 0, false, false
     end
     active_before = false
+    -- Ausserhalb des Modus: Linksklick auf den oberen Bildschirm = kurzes
+    -- Antippen der Touchscreen-Mitte (z. B. Dialog nach dem Untersuchen
+    -- weiter, ohne nach unten zu wechseln).
+    local m = mouse(frame)
+    local down = m.down and m.inside_top
+    if down and not was_down and out_tap == 0 then out_tap = TAP_VBLANKS end
+    was_down = down
+    if out_tap > 0 then
+      input.set{ touch = true, touch_x = 160, touch_y = 120 }
+      out_tap = out_tap - 1
+    end
     return
   end
   if not active_before then
     log(string.format("Lupenmodus an (Spielframe %d)", frame))
     active_before = true
+    out_tap = 0
   end
 
   local m = mouse(frame)
@@ -128,8 +143,7 @@ on_frame(function(frame)
   if esc and not esc_was then pending_exit = true end
   esc_was = esc
 
-  -- ESC: Lupensymbol oben rechts auf dem Touchscreen antippen (beendet den
-  -- Modus wie ein Tippen auf das Symbol).
+  -- ESC: "Back to Map" unten auf dem Touchscreen antippen (Raum verlassen).
   if pending_exit and state == "drag" and hold >= MIN_HOLD then release() end
   if pending_exit and state == "idle" and lift == 0 then
     pending_exit, pending_tap = false, false

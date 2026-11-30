@@ -612,7 +612,7 @@ Zustaende (W-Buffer, prozedurale Textur, Cube-/Shadow-/Projection-Texturen)
 fallen je Draw auf den Software-Pfad zurueck. `HLE_GTIME=1` meldet alle 5 s
 zusaetzlich `[hwtime]` (Listen, Draws, D3D-Batches, Flush-/Wartezeit,
 Ueberlappungs-Umbrueche, `ziel_laden` = Laden eines Ziels aus dem Gast
-(Anzahl/ms), `behalten` = Zielwechsel ohne Laden aus dem Zielcache).
+(Anzahl/ms), `behalten` = Zielwechsel ohne Laden aus dem Zielcache) sowie `[present]` (Zeit der Bildausgabe unter `hw_lock`: `sperre_ms`, davon `present_ms`, laengster Einzelaufruf `max_ms`; haelt die Ausgabe die Sperre lange, wartet der GX-Worker, sichtbar als `sperre_ms` in `[hwtime]`).
 
 ## Referenz
 

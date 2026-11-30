@@ -402,7 +402,11 @@ Loslassen nach 8 Spielframes am Ziel oder am Rand des Wischbereichs;
 Linksklick ueber dem oberen Bildschirm = Antippen 160/120 fuer 3
 Spielframes. Kein Gastspeicher wird geschrieben. Zeiger ausgeblendet nur
 im Modus ueber dem oberen Bildschirm.
-ESC tippt das Lupensymbol (295,20) an und beendet den Modus.
+ESC tippt "Back to Map" (160,220) an und verlaesst den Raum (im normalen
+Raum gibt es kein Symbol zum Verlassen des Untersuchungsmodus; das
+Lupensymbol (295,20) gibt es nur im Tutorial). Ausserhalb des Modus wird ein
+Linksklick ueber dem oberen Bildschirm zum Antippen der Touchscreen-Mitte
+(Dialoge weiter).
 
 **Kosten.** Die Knotensuche `0x0027E7F8` laeuft 0-3 Mal je Spielframe
 (gezaehlt, `lupe` bis g7500); der Hook kostet also nichts Messbares. Die
