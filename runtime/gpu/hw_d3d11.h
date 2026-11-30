@@ -324,6 +324,21 @@ int hw_surface_read(const unsigned char *color_mem, unsigned char *out, int cap,
 void hw_display_transfer(const unsigned char *src, const unsigned char *dst,
                          uint32_t in_size, uint32_t out_size, uint32_t flags,
                          uint32_t extent);
+/* Folgeschritt Arbeitspaket 10, vor dem CPU-DisplayTransfer (gpu.c): liegt
+ * die ganze Quelle [src, src+ni) in genau einem noch nicht zurueckgelesenen
+ * RGBA8-Farbergebnis, wird der Transfer selbst veroeffentlicht (GPU-Kopie der
+ * Quelle; Zielbereich [dst, dst+no) geschuetzt) und erst beim ersten Zugriff
+ * auf das Ziel mit gpu_pica_display_transfer_buf gerechnet. Rueckgabe 1 =
+ * uebernommen (der Aufrufer rechnet den Transfer nicht und meldet Quelle und
+ * Ziel nicht), 0 = wie bisher. */
+int hw_display_transfer_defer(const unsigned char *src, uint64_t ni, const unsigned char *dst,
+                              uint64_t no, uint32_t in_size, uint32_t out_size, uint32_t flags);
+/* Fuer main.c: 1, wenn die Anzeige dieses Framebuffers aus einer
+ * GPU-Anzeigeflaeche kommt, deren Gastbytes noch ausstehen (das CPU-Bild
+ * braucht dann nicht dekodiert zu werden; es wuerde das Ruecklesen
+ * erzwingen). Parameter wie hw_display_lookup. */
+int hw_display_pending(const unsigned char *ptr, uint32_t stride, uint32_t fmt,
+                       int columns, int rows);
 /* Fuer runtime/gpu/hw_present.c: Context-Sperre, Device/Context
  * (ID3D11Device* / ID3D11DeviceContext*) und die Anzeigeflaeche
  * (ID3D11ShaderResourceView*, Gast-Orientierung: Texel (x, y) = Pixel x der

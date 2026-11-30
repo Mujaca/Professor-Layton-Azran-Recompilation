@@ -526,10 +526,15 @@ GX-Befehl, praktisch ohne eigene Kosten; die Zyklen haengen kaum an
 fremder Last und eignen sich fuer A/B-Vergleiche von CPU-Optimierungen),
 `HLE_RBTRACE=1` (Arbeitspaket 10, alle 5 s `[rbtrace]`: Zahl der
 veroeffentlichten GPU-Ergebnisse, davon ohne Lesen verworfen (MemoryFill
-ueberschreibt sie ganz), noch offene; je Anlass des Ruecklesens die Zahl,
+ueberschreibt sie ganz), noch offene, dazu (Folgeschritt) `gpu_transfer`
+(DisplayTransfers, die selbst veroeffentlicht statt gerechnet wurden),
+`gpu_textur` (Texturzeilen aus der GPU-Kopie eines ausstehenden Ziels) und
+`gestutzt` (MemoryFill ueber Anfang/Ende eines Ergebnisses ohne Lesen); je
+Anlass des Ruecklesens die Zahl,
 `warten_ms` auf die GPU und `abstand_us` seit der Veroeffentlichung. Anlaesse:
 `transfer_quelle`/`transfer_ziel`, `textur`, `memfill`, `dma_*`, `datei_*`,
-`ziel_laden`, `liste`, `anzeige`, `sw_pfad`, ...; Zugriffe ueber den
+`ziel_laden`, `liste`, `anzeige`, `bild` (CPU-Bild in main.c, z. B. fuer
+Screenshots), `sw_pfad`, ...; Zugriffe ueber den
 Seitenschutz als `zugriff:<Funktion>` (Symbol per dbghelp aus der PDB neben
 port.exe, z. B. Gastcode). Zeigt, wer die Bytes eines Renderziels wirklich
 braucht; siehe docs/GAME_NOTES.md "Ruecklesen bei Bedarf"),

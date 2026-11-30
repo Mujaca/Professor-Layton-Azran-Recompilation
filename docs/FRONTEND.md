@@ -361,6 +361,22 @@ Aufloesung anzeigen, ohne dass sich irgendetwas Gastsichtbares aendert.
   erste noch geschuetzt ist. Schlaegt das fehl, liest der Renderer wie
   frueher sofort zurueck. Gastsichtbar bleibt alles bitgleich; Diagnose
   `HLE_RBTRACE` (docs/TOOLS.md).
+  Folgeschritt (Branch readback2): Liegt die Quelle eines DisplayTransfers
+  noch auf der GPU, wird auch der Transfer nur veroeffentlicht (GPU-Kopie der
+  Quelle, Framebuffer geschuetzt) und erst beim Lesen mit demselben Kern
+  gerechnet; Texturen, die in ein ausstehendes Ziel reichen, bekommen diese
+  Zeilen per Shader aus dessen GPU-Kopie; ein MemoryFill ueber Anfang/Ende
+  eines Ergebnisses stutzt es, statt es zu lesen. Die Anzeige zeigt solche
+  Framebuffer aus der GPU-Anzeigeflaeche, und `main.c` dekodiert sie fuer das
+  CPU-Bild nicht (das erzwaenge das Rechnen); vor einer Aufnahme
+  (`--shot`, `--shot-every`) dekodiert es vollstaendig, Screenshots bleiben
+  das exakte Gastbild. Das CPU-Bild liest Framebuffer als gemeldeter Leser
+  ueber die Zweitansicht (eine mit dem Nachbarpuffer geteilte Seite fordert
+  dessen Ergebnis nicht mehr an) und haelt dabei `hw_lock`, damit der Puffer
+  waehrend des Dekodierens nicht wieder ausstehend wird. Ausgelassene
+  Bildschirme werden fuer Aufnahmen mit den Bindungen desselben Bildes
+  nachdekodiert; das GDI-Bild wird nur aus vollstaendig dekodierten Bildern
+  aktualisiert (sonst bleibt das letzte stehen).
 * **Threading:** Das Immediate Context gehoert dem GX-Worker. Die Anzeige
   zeichnet in einen Deferred Context und fuehrt die Befehlsliste unter
   `hw_lock()` mit wiederhergestelltem Context-Zustand aus; alle

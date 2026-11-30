@@ -338,14 +338,30 @@ static void dc_execute(void)
     }
 }
 
-void hwp_frame(const unsigned char *mem, size_t mem_size, const HwpScreen scr[2],
-               const uint8_t *rgb)
+int hwp_frame(const unsigned char *mem, size_t mem_size, const HwpScreen scr[2],
+              const uint8_t *rgb, int need_gpu)
 {
     ID3D11ShaderResourceView *srv[2] = { NULL, NULL };
     int i, need_cpu = 0, W = g_cw * g_s, H = g_ch * g_s;
     PCb cb;
-    if (!g_on) return;
+    if (!g_on) return 0;
     hw_lock();
+    /* need_gpu: Bildschirme, die main.c nicht dekodiert hat (ausstehender
+       GPU-Transfer); ohne GPU-Flaeche nichts zeichnen, der Aufrufer dekodiert
+       und ruft erneut. */
+    for (i = 0; i < 2; i++) {
+        const HwpScreen *s = &scr[i];
+        int tw = 0, th = 0;
+        void *v = NULL;
+        if (!(need_gpu & (1 << i))) continue;
+        if (s->valid && s->address != 0u && (size_t)s->address < mem_size)
+            v = hw_display_lookup(mem + s->address, s->stride, s->format, s->columns,
+                                  s->rows, &tw, &th);
+        if (v == NULL || tw != s->rows * g_s || th < s->columns * g_s) {
+            hw_unlock();
+            return 1 << i;
+        }
+    }
     for (i = 0; i < 2; i++) {
         const HwpScreen *s = &scr[i];
         int tw = 0, th = 0;
@@ -404,6 +420,7 @@ void hwp_frame(const unsigned char *mem, size_t mem_size, const HwpScreen scr[2]
     dc_execute();
     g_have_frame = 1;
     hw_unlock();
+    return 0;
 }
 
 static HwpChain *chain_for(HWND hwnd, int cw, int ch)
