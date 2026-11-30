@@ -1841,7 +1841,7 @@ static void ag_run(ArmCpu *c, unsigned char *a, unsigned char *b, int async, uin
     int k;
     hw_set_guest_alias(async ? a : NULL, async ? b : NULL, async ? 0x400000u : 0u);
     for (k = 0; k < 768; k++) a[AG_TEX + k] = (unsigned char)(k * 37u + 11u);
-    for (k = 0; k < 6; k++) prot[k] = 0;
+    for (k = 0; k < 7; k++) prot[k] = 0;
     gpu_pica_reset();
     gpu_pica_set_render_hw(1);
     /* 1: Szene B ins FB, DisplayTransfer FB -> AG_OUT (flags). */
@@ -1892,13 +1892,39 @@ static void ag_run(ArmCpu *c, unsigned char *a, unsigned char *b, int async, uin
     fw[1] = FB + 256u; fw[2] = 0x99AABBCCu; fw[3] = FB + 1024u;
     gpu_gsp_memory_fill_cmd(c, fw);
     memcpy(out + 6144 + 64, a + FB, 1024);
+    /* 7 (Review 2a51b98): Textur aus der GPU-Kopie, das Ergebnis gelesen,
+       dann MemoryFill zurueck auf genau die alten Gastbytes (0): Hash und
+       Teil-Upload sehen keine Aenderung, die Textur darf das Ergebnis nicht
+       behalten. */
+    fw[1] = FB; fw[2] = 0u; fw[3] = FB + 1024u;
+    gpu_gsp_memory_fill_cmd(c, fw);
+    gpu_run_pica_list(c, LIST, scene_b(c));
+    ag_draw_tex(c);
+    hw_guest_access(a + FB, 1024u, 0, "test");
+    gpu_gsp_memory_fill_cmd(c, fw);
+    ag_draw_tex(c);
+    memcpy(out + 7168 + 64, a + AG_FB2, 1024);
+    /* 8 (Review 2a51b98): zweimal gestutzt, der zweite Fill schreibt die
+       alten Bytes (0): Texturzeilen ausserhalb des neuen Fensters muessen die
+       Fill-Bytes zeigen, nicht die GPU-Kopie. */
+    gpu_gsp_memory_fill_cmd(c, fw);
+    gpu_run_pica_list(c, LIST, scene_b(c));
+    ag_draw_tex(c);
+    fw[1] = FB; fw[2] = 0u; fw[3] = FB + 128u;
+    gpu_gsp_memory_fill_cmd(c, fw);
+    ag_draw_tex(c);
+    fw[1] = FB + 128u; fw[2] = 0u; fw[3] = FB + 256u;
+    gpu_gsp_memory_fill_cmd(c, fw);
+    prot[6] = ag_noaccess(a + FB + 1023);
+    ag_draw_tex(c);
+    memcpy(out + 8192 + 64, a + AG_FB2, 1024);
     hw_guest_access(a, 0x400000u, 2, "test");     /* alles zurueck vor dem Umschalten */
     hw_set_guest_alias(NULL, NULL, 0);
 }
 
 static void test_async_gpu(void)
 {
-    enum { SZ = 0x400000, N = 7 * 1024 + 64 };
+    enum { SZ = 0x400000, N = 9 * 1024 + 64 };
     static const struct { uint32_t flags; const char *name; } fv[] = {
         { 0x00001000u, "RGBA8 -> RGB8" },
         { 0x00000000u, "RGBA8 -> RGBA8" },
@@ -1912,7 +1938,7 @@ static void test_async_gpu(void)
                                     0, SZ, NULL);
     unsigned char *a = NULL, *b = NULL;
     ArmCpu c2;
-    int prot[6], dummy[6], i;
+    int prot[7], dummy[7], i;
     char msg[200];
     if (sec != NULL) {
         a = (unsigned char *)MapViewOfFile(sec, FILE_MAP_ALL_ACCESS, 0, 0, SZ);
@@ -1949,6 +1975,13 @@ static void test_async_gpu(void)
                       memcmp(ref + 5120 + 64, ref + 4096 + 64, 1024) != 0,
                   "MemoryFill ueber Anfang/Ende eines ausstehenden Ziels: Rest bleibt "
                   "ausstehend, bitgleich");
+        if (i == 0) {
+            check(memcmp(ref + 7168 + 64, got + 7168 + 64, 1024) == 0 &&
+                      memcmp(ref + 7168 + 64, ref + 1024 + 64, 1024) != 0,
+                  "Textur nach Lesen und MemoryFill auf die alten Bytes: bitgleich");
+            check(prot[6] && memcmp(ref + 8192 + 64, got + 8192 + 64, 1024) == 0,
+                  "Textur nach zweimaligem Stutzen (alte Bytes): bitgleich");
+        }
     }
     UnmapViewOfFile(a);
     UnmapViewOfFile(b);

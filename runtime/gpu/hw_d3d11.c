@@ -4623,6 +4623,20 @@ static int pub_write(HwPub *e, unsigned long long *wait_us)
  * (wie shadow_capture nach dem frueheren Rueckschreiben); beim Verwerfen ist
  * der GPU-Inhalt veraltet -> Ziel neu laden. Oberflaechen: Hash bilden bzw.
  * ungueltig. */
+/* Texturen, deren Zeilen aus der GPU-Kopie von Ergebnis id stammen, beim
+ * naechsten Binden vollstaendig neu dekodieren. */
+static void tex_forget_overlay(unsigned long long id)
+{
+    int i;
+    for (i = 0; i < HW_TEX_CACHE_N; i++) {
+        HwTexSlot *s = &g_texcache[i];
+        if (!s->valid || s->ov_id != id) continue;
+        s->ov_id = 0;
+        s->force_full = 1;
+        s->stale = 1;
+    }
+}
+
 static void pub_post(HwPub *e, int resolved)
 {
     int i, p = e->part;
@@ -4639,16 +4653,12 @@ static void pub_post(HwPub *e, int resolved)
         return;
     }
     if (p == 0) {
-        /* Texturen mit Kachelzeilen aus der GPU-Kopie (tex_overlay): nach dem
-           Lesen stehen dieselben Bytes im Gast (Inhalt stimmt; Hash/Teil-
-           Upload sehen die Aenderung); verworfen (MemoryFill) koennten
-           Zeilen mit unveraenderten Altbytes stehen bleiben -> alles neu. */
-        for (i = 0; i < HW_TEX_CACHE_N; i++) {
-            HwTexSlot *s = &g_texcache[i];
-            if (!s->valid || s->ov_id != e->id) continue;
-            s->ov_id = 0;
-            if (!resolved) { s->force_full = 1; s->stale = 1; }
-        }
+        /* Texturen mit Kachelzeilen aus der GPU-Kopie (tex_overlay): Hash und
+           src beschreiben noch die alten Gastbytes, die Textur das Ergebnis.
+           Gelesen wie verworfen koennen spaeter wieder genau die alten Bytes
+           im Gast stehen (z. B. MemoryFill auf den alten Wert), ohne dass
+           Hash/Teil-Upload es merken -> beim naechsten Binden alles neu. */
+        tex_forget_overlay(e->id);
     }
     if (g_pend_id[p] == e->id) {
         g_pend_id[p] = 0;
@@ -4760,7 +4770,12 @@ static int pub_trim(HwPub *e, uintptr_t lo, uintptr_t hi)
     if (!e->trim) {
         pub_post(e, 0);
         e->trim = 1;
+    } else if (e->kind == 0 && e->part == 0) {
+        /* Jedes weitere Stutzen: Texturzeilen ausserhalb des neuen Fensters
+           stammen noch aus der GPU-Kopie. */
+        tex_forget_overlay(e->id);
     }
+    e->ver++;                       /* neues Fenster = neuer Stand fuer tex_overlay */
     e->wlo = nlo;
     e->whi = nhi;
     if (e->dlo < nlo) e->dlo = nlo;

@@ -770,6 +770,10 @@ je 5 s, GX ~42 ms) kam readback2 kurz darauf auf `rueck_ms` 46-49 und GX
 ~22 ms (Zwischenstand vor dem Stutzen beim MemoryFill; nicht gleichzeitig
 gemessen, die GPU-Phase kann gewechselt haben).
 
+* Review-Nachtrag: Texturen mit Zeilen aus der GPU-Kopie werden beim Lesen,
+  Verwerfen und bei jedem Stutzen des Ergebnisses vollstaendig neu
+  dekodiert (Hash/src beschrieben noch die alten Gastbytes; ein spaeterer
+  MemoryFill auf genau diese Bytes blieb sonst unbemerkt); Selbsttests dazu.
 * Rest im Dialog: ~0,5x je Gast-Frame `textur` auf dem verzoegerten
   Transfer bei `0x1F300000` (liegt im 512x1024-Texturbereich hinter dem
   Figurenziel), ~9 ms nach dem Transfer, gemessen ohne Warten; bei sehr

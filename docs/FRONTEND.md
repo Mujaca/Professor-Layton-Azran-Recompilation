@@ -372,8 +372,11 @@ Aufloesung anzeigen, ohne dass sich irgendetwas Gastsichtbares aendert.
   (`--shot`, `--shot-every`) dekodiert es vollstaendig, Screenshots bleiben
   das exakte Gastbild. Das CPU-Bild liest Framebuffer als gemeldeter Leser
   ueber die Zweitansicht (eine mit dem Nachbarpuffer geteilte Seite fordert
-  dessen Ergebnis nicht mehr an). Faellt die Swapchain-Ausgabe aus, zeigt
-  das GDI-Fenster solche Bildschirme schwarz.
+  dessen Ergebnis nicht mehr an) und haelt dabei `hw_lock`, damit der Puffer
+  waehrend des Dekodierens nicht wieder ausstehend wird. Ausgelassene
+  Bildschirme werden fuer Aufnahmen mit den Bindungen desselben Bildes
+  nachdekodiert; das GDI-Bild wird nur aus vollstaendig dekodierten Bildern
+  aktualisiert (sonst bleibt das letzte stehen).
 * **Threading:** Das Immediate Context gehoert dem GX-Worker. Die Anzeige
   zeichnet in einen Deferred Context und fuehrt die Befehlsliste unter
   `hw_lock()` mit wiederhergestelltem Context-Zustand aus; alle

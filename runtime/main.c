@@ -117,57 +117,67 @@ static uint64_t screen_bytes(const FbScreen *s, int columns, int rows) {
     return stride * (uint64_t)(columns - 1) + (uint64_t)rows * bpp;
 }
 
+/* Framebindungen des letzten compose_frame (Bildschirm 0 oben, 1 unten). */
+static FbScreen g_fs[2];
+static const int g_fs_cols[2] = { FB_TOP_COLUMNS, FB_BOTTOM_COLUMNS };
+static const int g_fs_rows[2] = { FB_TOP_ROWS, FB_BOTTOM_ROWS };
+static const int g_fs_x[2] = { 0, FB_BOTTOM_X };
+static const int g_fs_y[2] = { 0, FB_BOTTOM_Y };
+
+/* Bildschirme aus mask mit den Bindungen des letzten compose_frame nach g_rgb
+ * dekodieren. HW-Renderer: als gemeldeter Leser (ausstehende Ergebnisse
+ * genau in diesen Bytes zuerst in den Gast, gelesen ueber die Zweitansicht;
+ * eine mit dem Nachbarpuffer geteilte Seite fordert dessen Ergebnis nicht
+ * an), und hw_lock bleibt bis zum Ende des Dekodierens gehalten: kein
+ * verzoegerter Transfer und kein Veroeffentlichen kann den Puffer
+ * dazwischen wieder auf "ausstehend" setzen (die Zweitansicht zeigte sonst
+ * still alte Bytes). */
+static void decode_screens(int mask) {
+    int hw = gpu_pica_render_hw(), i;
+    if (hw) hw_lock();
+    for (i = 0; i < 2; i++) {
+        const unsigned char *view = g_mem;
+        const FbScreen *s = &g_fs[i];
+        if (!(mask & (1 << i))) continue;
+        if (!fb_screen_in_bounds(s, g_fs_cols[i], g_fs_rows[i], MEM_SIZE)) continue;
+        if (hw) {
+            const unsigned char *p = gpu_pica_guest_access(
+                g_mem + s->address, (uint32_t)screen_bytes(s, g_fs_cols[i], g_fs_rows[i]), 0,
+                "bild");
+            if (p != NULL) view = p - s->address;
+        }
+        fb_blit_screen(g_rgb, FB_W, FB_H, g_fs_x[i], g_fs_y[i], g_fs_cols[i], g_fs_rows[i],
+                       view, MEM_SIZE, s);
+    }
+    if (hw) hw_unlock();
+}
+
 /* full = 1: beide Bildschirme dekodieren (Screenshots: exakt das Bild des
  * Gastspeichers); 0: mit HW-Anzeige ausstehende GPU-Bildschirme auslassen. */
 static void compose_frame(int full) {
     HleGspFrame top, bottom;
-    FbScreen ft, fb;
-    int skip = 0;
+    int skip = 0, i;
     hle_gsp_frame(0, &top);
     hle_gsp_frame(1, &bottom);
     g_top = top;
     g_bottom = bottom;
-    ft.valid = top.valid;
-    ft.address = top.address;
-    ft.stride = top.stride;
-    ft.format = top.format;
-    fb.valid = bottom.valid;
-    fb.address = bottom.address;
-    fb.stride = bottom.stride;
-    fb.format = bottom.format;
-    const unsigned char *view[2] = { g_mem, g_mem };
-    if (gpu_pica_render_hw()) {
-        const FbScreen *s2[2] = { &ft, &fb };
-        const int cols[2] = { FB_TOP_COLUMNS, FB_BOTTOM_COLUMNS };
-        const int rows[2] = { FB_TOP_ROWS, FB_BOTTOM_ROWS };
-        int i;
-        for (i = 0; i < 2; i++) {
-            const unsigned char *p;
-            if (!fb_screen_in_bounds(s2[i], cols[i], rows[i], MEM_SIZE)) continue;
-            if (!full && hwp_active() &&
-                hw_display_pending(g_mem + s2[i]->address, s2[i]->stride, s2[i]->format,
-                                   cols[i], rows[i])) {
+    g_fs[0].valid = top.valid;
+    g_fs[0].address = top.address;
+    g_fs[0].stride = top.stride;
+    g_fs[0].format = top.format;
+    g_fs[1].valid = bottom.valid;
+    g_fs[1].address = bottom.address;
+    g_fs[1].stride = bottom.stride;
+    g_fs[1].format = bottom.format;
+    if (!full && gpu_pica_render_hw() && hwp_active()) {
+        for (i = 0; i < 2; i++)
+            if (fb_screen_in_bounds(&g_fs[i], g_fs_cols[i], g_fs_rows[i], MEM_SIZE) &&
+                hw_display_pending(g_mem + g_fs[i].address, g_fs[i].stride, g_fs[i].format,
+                                   g_fs_cols[i], g_fs_rows[i]))
                 skip |= 1 << i;
-                continue;
-            }
-            /* Gemeldeter Leser: ausstehende Ergebnisse genau in diesen Bytes
-               zuerst in den Gast, gelesen wird ueber die Zweitansicht. Teilt
-               der Framebuffer eine Seite mit einem Nachbarpuffer, dessen
-               Ergebnis noch aussteht (Doppelpufferung: Ende des einen =
-               Anfang des anderen), bleibt dieses ungelesen. */
-            p = gpu_pica_guest_access(g_mem + s2[i]->address,
-                                      (uint32_t)screen_bytes(s2[i], cols[i], rows[i]), 0,
-                                      "bild");
-            if (p != NULL) view[i] = p - s2[i]->address;
-        }
     }
     memset(g_rgb, 0, sizeof(g_rgb));
-    if (!(skip & 1))
-        fb_blit_screen(g_rgb, FB_W, FB_H, 0, 0, FB_TOP_COLUMNS, FB_TOP_ROWS, view[0], MEM_SIZE,
-                       &ft);
-    if (!(skip & 2))
-        fb_blit_screen(g_rgb, FB_W, FB_H, FB_BOTTOM_X, FB_BOTTOM_Y, FB_BOTTOM_COLUMNS,
-                       FB_BOTTOM_ROWS, view[1], MEM_SIZE, &fb);
+    decode_screens(3 & ~skip);
     g_rgb_skip = skip;
 }
 
@@ -176,7 +186,7 @@ static void compose_frame(int full) {
  * kommen aus g_rgb. */
 static void present_frame(void) {
     HwpScreen scr[2];
-again:
+    int miss;
     memset(scr, 0, sizeof(scr));
     scr[0].valid = g_top.valid;
     scr[0].address = g_top.address;
@@ -194,11 +204,12 @@ again:
     scr[1].dy = BOT_Y;
     scr[1].columns = FB_BOTTOM_COLUMNS;
     scr[1].rows = FB_BOTTOM_ROWS;
-    if (hwp_frame(g_mem, MEM_SIZE, scr, g_rgb, g_rgb_skip) != 0) {
+    while ((miss = hwp_frame(g_mem, MEM_SIZE, scr, g_rgb, g_rgb_skip)) != 0) {
         /* Ein ausgelassener Bildschirm hat inzwischen keine GPU-Flaeche mehr
-           (z. B. neuer Transfer dazwischen): doch dekodieren. */
-        compose_frame(1);
-        goto again;
+           (z. B. neuer Transfer dazwischen): mit denselben Bindungen doch
+           dekodieren. */
+        decode_screens(miss);
+        g_rgb_skip &= ~miss;
     }
 }
 
@@ -210,8 +221,12 @@ static int present_pane(const WinPresentInfo *in) {
 
 static void save_shot(const char *path) {
     /* Die Hauptschleife dekodiert vor einer geplanten Aufnahme vollstaendig;
-       sonst (Programmende) jetzt nachholen. */
-    if (g_rgb_skip) compose_frame(1);
+       sonst die ausgelassenen Bildschirme jetzt nachholen - mit den
+       Bindungen des zuletzt zusammengesetzten Bildes, nicht neu gelesenen. */
+    if (g_rgb_skip) {
+        decode_screens(g_rgb_skip);
+        g_rgb_skip = 0;
+    }
     if (fb_write_bmp(path, g_rgb, FB_W, FB_H)) {
         printf("Screenshot: %s (%dx%d: oben %dx%d, unten %dx%d)\n", path, FB_W,
                FB_H, FB_TOP_COLUMNS, FB_TOP_ROWS, FB_BOTTOM_COLUMNS, FB_BOTTOM_ROWS);
@@ -590,8 +605,10 @@ int main(int argc, char **argv) {
             }
             compose_frame(full);
         }
-        win_blit(g_rgb, FB_W, FB_H);
         if (hwp_active()) present_frame();
+        /* GDI-Bild nur aus vollstaendig dekodierten Bildern (ausgelassene
+           Bildschirme waeren schwarz; dann bleibt das letzte stehen). */
+        if (g_rgb_skip == 0) win_blit(g_rgb, FB_W, FB_H);
         if (shot != NULL && shot_every > 0) {
             if (shot_guest) {
                 /* Diagnose: Aufnahme an denselben Gast-Frames beider Pfade
