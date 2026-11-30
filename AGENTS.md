@@ -46,6 +46,10 @@ diese Liste schrumpft, nicht wächst.
 * Wegwerfskripte gehören nach `scratch/` (in `.gitignore`), nicht nach
   `tools/`. Neue Tools in `tools/` nur, wenn sie dauerhaft gebraucht werden
   und in `docs/TOOLS.md` stehen.
+* **Ohne Ton testen:** Jeder Start von `port.exe` durch einen Agenten läuft
+  stumm: `HLE_MUTE=1` in der Umgebung setzen oder `--mute` übergeben
+  (Testläufe mit `--deterministic`/`--shot`/`--frames` sind ohnehin stumm).
+  Der Mensch spielt oft parallel; Ton aus Agentenläufen stört.
 * Keine neuen Umgebungsvariablen als Schalter für Spielverhalten. Erlaubt
   sind nur Diagnose-/Log-Schalter (`HLE_LOG`, `HLE_TRACE`, …), die
   Gastzustand nicht verändern.

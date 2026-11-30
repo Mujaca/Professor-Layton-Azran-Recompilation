@@ -255,6 +255,11 @@ out/port.exe [romfs] [--frames N] [--frames-guest N] [--shot datei.bmp] [--shot-
   der beiden Pfade auseinanderlaeuft (`[port] ... gast=`).
 * `HLE_AUDIO_WAV=datei.wav` schreibt den erzeugten DSP-Ton zusaetzlich als
   WAV (32728 Hz Stereo); `HLE_LOG` meldet am Ende `host_dropped`/`underruns`.
+* **Ton aus:** `--mute` oder `HLE_MUTE=1` schaltet die Lautsprecherausgabe
+  ab. Testlaeufe (`--deterministic`, `--shot`, `--shot-every`, `--frames`,
+  `--frames-guest`) sind automatisch stumm. Nur die Host-Ausgabe entfaellt:
+  der DSP rechnet weiter, `HLE_AUDIO_WAV` schreibt weiter, der Gastzustand
+  bleibt gleich. Agenten setzen `HLE_MUTE=1` fuer jeden Start (AGENTS.md).
 * `HLE_HW_STATE=1` meldet im Hardware-Pfad jede neue Kombination der
   Output-Merger-/Stencil-/Fog-Register einmal als `[hwstate]` (reines Lesen,
   keine Zustandsaenderung) sowie alle 5 s `[texcache]` mit Textur-Uploads/s

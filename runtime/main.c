@@ -27,6 +27,7 @@
  */
 #include "arm_cpu.h"
 #include "arm_trace.h"
+#include "dsp_hle.h"
 #include "frame_clock.h"
 #include "framebuffer.h"
 #include "gpu.h"
@@ -276,6 +277,7 @@ int main(int argc, char **argv) {
     int mods_cli = -1;            /* -1 = port.ini [mods] enabled entscheidet */
     const char *mods_dir = NULL;
     int console_cli = -1;         /* -1 = port.ini [debug] console */
+    int mute = 0;                 /* nur Host-Ausgabe, Gast unveraendert */
     /* Arbeitspaket 7: Ausgabe immer in logs/port-*.log (logtee.h). */
     log_init();
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -305,6 +307,7 @@ int main(int argc, char **argv) {
             g_press_n = press_spec_parse(argv[++i], g_press, g_press_n, PRESS_MAX);
         else if (strcmp(argv[i], "--savedata") == 0 && i + 1 < argc) savedata = argv[++i];
         else if (strcmp(argv[i], "--deterministic") == 0) det = 1;
+        else if (strcmp(argv[i], "--mute") == 0) mute = 1;
         else if (strcmp(argv[i], "--mods") == 0) mods_cli = 1;
         else if (strcmp(argv[i], "--no-mods") == 0) mods_cli = 0;
         else if (strcmp(argv[i], "--mods-dir") == 0 && i + 1 < argc) mods_dir = argv[++i];
@@ -339,6 +342,20 @@ int main(int argc, char **argv) {
         else romfs = argv[i];
     }
     if (shot != NULL && frames_limit < 0 && guest_limit < 0) frames_limit = 600;
+    {
+        /* Ton aus: --mute, HLE_MUTE=1 (fuer Agenten-/Testlaeufe) oder
+         * automatisch in Testlaeufen (--deterministic, --shot*, --frames*).
+         * Schaltet nur die waveOut-Ausgabe ab; der DSP rechnet weiter,
+         * HLE_AUDIO_WAV schreibt weiter, der Gastzustand ist unveraendert. */
+        const char *e = getenv("HLE_MUTE");
+        if (e != NULL && *e && strcmp(e, "0") != 0) mute = 1;
+        if (det || shot != NULL || shot_every > 0 || frames_limit >= 0 || guest_limit >= 0)
+            mute = 1;
+        if (mute) {
+            audio_dsp_set_host_output(0);
+            printf("[port] Ton aus (--mute, HLE_MUTE oder Testlauf)\n");
+        }
+    }
 
     g_mem = (unsigned char *)calloc(1, MEM_SIZE);
     if (!g_mem) return fatal(2, "kein Speicher");
