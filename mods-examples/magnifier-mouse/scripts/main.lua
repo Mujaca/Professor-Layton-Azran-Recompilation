@@ -120,6 +120,7 @@ on_frame(function(frame)
     -- weiter, ohne nach unten zu wechseln).
     local m = mouse(frame)
     local down = m.down and m.inside_top
+    esc_was = host.key("ESC")   -- gehaltenes ESC loest beim Moduseintritt nichts aus
     if down and not was_down and out_tap == 0 then out_tap = TAP_VBLANKS end
     was_down = down
     if out_tap > 0 then

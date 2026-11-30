@@ -264,6 +264,13 @@ log("cond-errs", (pcall(hook.after, F0, function() end, {pc = 1})),
 hook.after(F0, function(r, entry) log("cond-after", entry.r0, r.r0) end, {r0 = 3, lr = 0x00100050})
 hook.replace(F0, function(r) return 55 end, {r0 = 4, r1 = 100})
 hook.before(F0, function(r) log("cond-never", r.r0) end, {r1 = 99})
+hook.before(F0, function(r) log("cond-never-lr", r.r0) end, {lr = 0x00100051})
+-- Im Hook gesetzter Hook laeuft erst beim naechsten Aufruf (idx 1 je VBlank einmal; guest.vblank() zaehlt ab 1, Setzen bei 1, erster Lauf bei 2).
+local nested = 0
+hook.after(0x00100100, function()
+  nested = nested + 1
+  if nested == 1 then hook.after(0x00100100, function() log("nested-ran", guest.vblank()) end) end
+end)
 '''
 
 
@@ -414,7 +421,9 @@ def main():
           "hook-Bedingung: pc, Nicht-Ganzzahl, negativer Wert, Nicht-Registername = Fehler")
     check(w0 == ["0", "0", "0", "2", "4", "0"], "hook-Bedingung: nur passende Eintritte wollen einen Hook")
     check(lines(out, "[mod:cond] cond-after") == ["[mod:cond] cond-after 3 7"] and "cond-never" not in log,
-          "hook-Bedingung: after nur bei r0 = 3 und lr passend, before mit r1 = 99 nie")
+          "hook-Bedingung: after nur bei r0 = 3 und lr passend, before mit r1 = 99 bzw. falschem lr nie")
+    check(lines(out, "[mod:cond] nested-ran")[:1] == ["[mod:cond] nested-ran 2"],
+          "im Hook gesetzter Hook laeuft erst beim naechsten Aufruf")
     check(len(c0) == 6 and "r0=00000037 r1=00000064 replaced=1" in c0[4] and
           all("r0=00000007 r1=00000064 replaced=0" in c0[i] for i in (0, 1, 2, 3, 5)),
           "hook-Bedingung: replace nur bei r0 = 4, sonst Rumpf")

@@ -170,7 +170,7 @@ end)
 | `hook.after(addr, fn)` | `fn(regs, entry)` after the body; `regs.r0`/`r1` hold the result and may be changed; `entry` = registers at body entry (after all before hooks), read-only |
 | `hook.replace(addr, fn)` | `fn(regs)` instead of the body. Returns `r0[, r1]`: integer (masked to 32 bits), `true`/`false` (1/0) or `nil` (register unchanged). The function then returns to its caller like `bx lr` |
 | `regs.r0` ... `regs.r15`, `regs.sp`, `regs.lr`, `regs.pc` | read (0..0xFFFFFFFF) and write (integer) the game thread's registers; `pc` (= `r15`) is the function address and read-only. Valid only while the hook runs |
-| `hook.*(addr, fn, when)` | optional condition: `when = {r0 = .., ..., r12 = .., sp = .., lr = ..}`. The hook only runs when the registers at entry have exactly these values (for `after`: the registers the body saw). The port checks this in C without calling Lua; on a mismatch the function runs as if it had no hook |
+| `hook.*(addr, fn, when)` | optional condition: `when = {r0 = .., ..., r12 = .., sp = .., lr = ..}`. The hook only runs when the registers at entry have exactly these values (for `after`: the registers the body saw). The port checks this in C without calling Lua; on a mismatch the function runs as if it had no hook. Conditions are checked at entry, before any before hook changes registers, so a before hook cannot make a condition match. A hook registered inside a hook runs from the next call on |
 
 * An address that is not the start of a translated function raises a Lua
   error that names the nearest function start before it.
@@ -223,7 +223,8 @@ Copy one into `mods/` to try it:
   hidden over the top screen while the mode is active; `Esc` leaves the
   mode by tapping "Back to Map" for you. Outside the mode a left click on
   the top screen taps the middle of the touch screen (to advance dialogs
-  without moving to the lower screen); otherwise
+  without moving to the lower screen; in a puzzle this taps the middle of
+  the board, so click the lower screen there); otherwise
   nothing changes. It only *reads* the magnifier position and moves it by
   generating stylus slides, exactly like a player would.
 

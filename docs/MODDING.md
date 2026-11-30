@@ -324,7 +324,7 @@ beide (`mod_hooks_install()` in `hle_init` vor `mlua_init`).
 | `hook.after(addr, fn)` | `fn(regs, entry)` nach dem Rumpf; `regs.r0/r1` = Ergebnis (aenderbar), `entry` = Register beim Eintritt in den Rumpf (nach den before-Hooks), nur lesend |
 | `hook.replace(addr, fn)` | `fn(regs)` statt des Rumpfs; Rueckgabe `r0[, r1]`: Ganzzahl (auf 32 Bit maskiert), `true/false` = 1/0, `nil` = Register unveraendert |
 | `regs.r0`..`regs.r15`, `regs.sp`, `regs.lr`, `regs.pc` | lesen (0..0xFFFFFFFF), schreiben (Ganzzahl, maskiert) ausser `pc`/`r15` (= Funktionsanfang, nur lesend); nur innerhalb des Hooks gueltig |
-| `hook.*(addr, fn, when)` | optionale Eintrittsbedingung `when = {r0 = .., ..., r12 = .., sp = .., lr = ..}`: der Hook laeuft nur, wenn die Register beim Eintritt genau diese Werte haben (bei `after`: die Register, die der Rumpf sah). Geprueft in C (`mlua_hook_wants`, aus `arm_hook_enter`), ohne Lua; passt kein Hook, laeuft der Rumpf inline wie ohne Hook |
+| `hook.*(addr, fn, when)` | optionale Eintrittsbedingung `when = {r0 = .., ..., r12 = .., sp = .., lr = ..}`: der Hook laeuft nur, wenn die Register beim Eintritt genau diese Werte haben (bei `after`: die Register, die der Rumpf sah). Geprueft in C (`mlua_hook_wants`, aus `arm_hook_enter`), ohne Lua; passt kein Hook, laeuft der Rumpf inline wie ohne Hook. Geprueft wird beim Eintritt, bevor before-Hooks Register aendern: ein before-Hook kann eine Bedingung nicht nachtraeglich erfuellen. Im Hook gesetzte Hooks laufen erst beim naechsten Aufruf |
 
 `addr` muss ein Funktionsanfang sein (Bit 0 = Thumb wird ignoriert), sonst
 Lua-Fehler mit dem naechsten Funktionsanfang davor als Hinweis

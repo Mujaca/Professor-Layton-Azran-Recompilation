@@ -516,7 +516,7 @@ Achtung: die Zeitmessung je Draw/Dreieck kostet selbst spuerbar, fps mit
 `HLE_GXSTAT=1` (alle 5 s `[gxstat]`: Gast-Frames, Wandzeit des GX-Workers in
 GX-Befehlen und dazwischen, je Gast-Frame die Befehlszeit und die
 CPU-Zyklen des Worker-Threads (`QueryThreadCycleTime`), dazu `sperre_ms`
-(Warten auf `hw_lock`, die Bildausgabe hielt die Sperre) und `rueck_ms`
+(Warten auf `hw_lock`, Summe aller Threads: GX-Worker, Fenster, Gast) und `rueck_ms`
 (Warten auf die GPU beim Ruecklesen eines Ziels per Map); zusaetzlich
 `[present]` wie bei `HLE_GTIME`. Viel `busy_ms` bei normalen Zyklen je
 Frame heisst: der Worker wartet. Gemessen nur je

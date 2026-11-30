@@ -882,7 +882,7 @@ static int api_hook_add(lua_State *L) {
             int ri = lua_type(L, -2) == LUA_TSTRING ? reg_index_of(lua_tostring(L, -2)) : -1;
             lua_Integer v;
             if (ri < 0 || ri > 14)
-                return luaL_error(L, "hook.%s: Bedingung: Schluessel muss r0..r12, sp oder lr sein", kname[kind]);
+                return luaL_error(L, "hook.%s: Bedingung: Schluessel muss r0..r14, sp oder lr sein", kname[kind]);
             if (!lua_isinteger(L, -1))
                 return luaL_error(L, "hook.%s: Bedingung %s: Wert muss eine Ganzzahl sein", kname[kind],
                                   lua_tostring(L, -2));
@@ -960,12 +960,13 @@ void mlua_set_hook_ops(const MluaHookOps *ops) {
  * Registrierungsreihenfolge) aufrufen; Bedingung gegen match pruefen. */
 static void run_hooks(uint32_t idx, uint32_t kind, const uint32_t *match, int with_entry) {
     lua_State *L = g.L;
-    int i, k;
+    int i, k, n0 = g.nrecs;     /* waehrend des Laufs gesetzte Hooks erst beim naechsten Aufruf */
     for (i = 0; i < g.nmods; i++) {
         LMod *m = &g.mods[i];
         FOR_HOOKS(k, idx) {
             HookRec h;
             if (m->disabled) break;
+            if (k > n0) break;              /* Kette ist nach Registrierung geordnet */
             h = g.recs[k - 1];              /* Kopie: ein Hook kann weitere anlegen (realloc) */
             if (h.idx != idx || h.mod != i || h.kind != kind || !hook_match(&h, match)) continue;
             lua_rawgeti(L, LUA_REGISTRYINDEX, h.fn_ref);

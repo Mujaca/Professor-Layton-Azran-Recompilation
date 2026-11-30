@@ -134,8 +134,13 @@ static int create_canvas(void)
     if (FAILED(ID3D11Device_CreateTexture2D(g_dev, &td, NULL, &g_upload))) return 0;
     if (FAILED(ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)g_upload, NULL,
                                                      &g_upload_srv))) return 0;
+    /* Statuszeilen: DEFAULT + UpdateSubresource nur bei Textaenderung. Eine
+       DYNAMIC-Textur muesste auf dem Deferred Context in jeder Befehlsliste
+       neu gemappt werden (sonst undefinierter Inhalt). */
     td.Width = TXT_W;
     td.Height = TXT_H;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.CPUAccessFlags = 0;
     if (FAILED(ID3D11Device_CreateTexture2D(g_dev, &td, NULL, &g_txt))) return 0;
     if (FAILED(ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)g_txt, NULL,
                                                      &g_txt_srv))) return 0;
@@ -516,8 +521,9 @@ static void txt_render(const char *const *lines, int nlines)
     }
     key[k] = 0;
     if (g_txt_rgba == NULL || strcmp(key, g_txt_key) == 0) return;
-    memcpy(g_txt_key, key, k + 1);
-    g_txt_w = 0;
+    g_txt_w = 0;                /* bis zum Erfolg ausgeblendet; Schluessel erst
+                                   danach setzen, damit ein GDI-Fehler erneut
+                                   versucht wird */
     h = nlines * 16 + 1;
     if (h > TXT_H) h = TXT_H;
     dc = CreateCompatibleDC(NULL);
@@ -569,6 +575,7 @@ static void txt_render(const char *const *lines, int nlines)
     g_txt_w = w > TXT_W ? TXT_W : w;
     g_txt_h = h;
     g_txt_dirty = 1;
+    memcpy(g_txt_key, key, k + 1);
 }
 
 int hwp_present(void *hwnd, int cw, int ch, int dst_x, int dst_y, int dst_w, int dst_h,
@@ -607,17 +614,8 @@ int hwp_present(void *hwnd, int cw, int ch, int dst_x, int dst_y, int dst_w, int
     }
     if (nlines > 0 && g_txt_w > 0) {
         if (g_txt_dirty) {
-            D3D11_MAPPED_SUBRESOURCE map;
-            int y;
-            if (SUCCEEDED(ID3D11DeviceContext_Map(g_dc, (ID3D11Resource *)g_txt, 0,
-                                                  D3D11_MAP_WRITE_DISCARD, 0, &map))) {
-                for (y = 0; y < g_txt_h; y++)
-                    memcpy((unsigned char *)map.pData + (size_t)y * map.RowPitch,
-                           g_txt_rgba + (size_t)y * TXT_W * 4, (size_t)TXT_W * 4);
-                ID3D11DeviceContext_Unmap(g_dc, (ID3D11Resource *)g_txt, 0);
-            }
-            /* Zwei Fenster mit verschiedenen Zeilen zeichnen die Textur
-               je Present neu (txt_render vergleicht den Text). */
+            ID3D11DeviceContext_UpdateSubresource(g_dc, (ID3D11Resource *)g_txt, 0, NULL,
+                                                  g_txt_rgba, TXT_W * 4, 0);
             g_txt_dirty = 0;
         }
         memset(&cb, 0, sizeof(cb));
