@@ -243,6 +243,10 @@ Ab M4 sind Bildvergleiche zulässig, vorher nicht.
     Native Bilder bitgleich zu master (froenborg, raetsel1 je Skala 1 und 3,
     Software-Renderer, Raetsel-Lauf 150/150, bostonius Skala 1 und 3);
     hd-Bilder bei Skala 3 an 10-16 Kantenpixeln je Bild anders (nur Anzeige).
+    Offen (Review): Schichten nur nach nativer Abdeckung sind im internen
+    Durchgang nicht immer in Reihenfolge; ein korrekter Versuch nach
+    Abbildung auf native Pixel kostete die Bildrate (20 Gast-fps), noetig ist
+    eine Abdeckung je interner Abtaststelle (docs/GAME_NOTES.md).
     Rest: Ruecklesen `textur` (Figurentextur reicht in einen verzoegerten
     DisplayTransfer), docs/GAME_NOTES.md "Alpha-Ueberlagerungen".
 

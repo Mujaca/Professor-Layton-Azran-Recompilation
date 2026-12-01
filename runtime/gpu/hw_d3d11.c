@@ -1752,7 +1752,9 @@ static int tgt_take(const HwDrawState *st, int *found)
  * die Staging-Textur: Map(WRITE) wartete, bis die GPU deren letzte Kopie
  * ausgefuehrt hatte, ~8 ms je Laden in der Schiesspassage) wird das Ziel auf
  * den Wert dieses Elements geloescht. Gleich wie das Laden: jedes Pixel
- * bekaeme denselben dekodierten Wert. Bedingungen: der ganze Puffer liegt im
+ * bekaeme denselben dekodierten Wert. Bedingungen: Breite/Hoehe Vielfache
+ * von 8 (sonst lesen die Ladeschleifen ueber w*h Elemente hinaus), der
+ * ganze Puffer liegt im
  * Gastbereich (sonst blieben Pixel beim Laden auf dem Vorgabewert), die
  * Bytes sind periodisch mit der Elementgroesse, und der Clear-Wert wird
  * exakt zur Ganzzahl (UNORM8: v/255; D16: z/65535; D24 als D32_FLOAT:
@@ -1770,6 +1772,8 @@ static int color_clear_value(const HwDrawState *st, int w, int h, float out[4])
     uint64_t n = (uint64_t)w * (uint64_t)h * bpp;
     unsigned char px[4];
     int i;
+    /* Ganze 8x8-Kacheln: dann liest die Ladeschleife genau diese n Bytes. */
+    if ((w & 7) != 0 || (h & 7) != 0) return 0;
     if (st->color_mem == NULL || n > st->color_size) return 0;
     if (!uniform_bytes(gv(st->color_mem), n, bpp)) return 0;
     if (st->color_format == 0u) {
@@ -1789,6 +1793,7 @@ static int depth_clear_value(const HwDrawState *st, int w, int h, float *z_out,
     uint64_t n = (uint64_t)w * (uint64_t)h * bpp;
     const unsigned char *m;
     uint32_t z, s = 0;
+    if ((w & 7) != 0 || (h & 7) != 0) return 0;      /* wie color_clear_value */
     if (st->depth_mem == NULL || n > st->depth_size) return 0;
     m = gv(st->depth_mem);
     if (!uniform_bytes(m, n, bpp)) return 0;

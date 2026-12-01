@@ -819,6 +819,8 @@ gemessen, die GPU-Phase kann gewechselt haben).
   (UNORM8, D16, D24 als D32_FLOAT; D24S8 nur mit Abstand), wird das Ziel
   geloescht statt dekodiert/hochgeladen - kein Map auf die Staging-Textur.
   Selbsttest Szene Z (D24S8 + Stencil, Toleranz 0). `[hwtime] geloescht`.
+  Review-Nachtrag: Clear-Laden nur bei Breite/Hoehe Vielfachen von 8 (sonst
+  lesen die Ladeschleifen ueber die gepruefte w*h-Flaeche hinaus).
 * hw_present.c: Present ohne Warten (`DXGI_PRESENT_DO_NOT_WAIT`), dazwischen
   `hw_lock` frei; vorher hielt ein blockierendes Present (bis 138-209 ms am
   Stueck gemessen) den GX-Worker an.
@@ -873,6 +875,21 @@ Schicht koennen sich in interner Aufloesung an der gemeinsamen Kante ein
 Pixel teilen und lesen dort dieselbe Momentaufnahme (wie bisher innerhalb
 eines Batches, nur fallen die Grenzen jetzt anders). Selbsttests Y/Z
 (Toleranz 0) auf GPU und WARP gruen.
+
+**Offen (Review 2026-12-01):** Die Schichten richten sich nur nach nativen
+Pixelmitten. Im internen Durchgang (Skala > 1) koennen zwei Dreiecke ohne
+gemeinsame native Pixelmitte sich eine interne Abtaststelle teilen; liegt
+das spaetere in einer niedrigeren Schicht, wird es intern zuerst gezeichnet
+(Farbe und Tiefe der hd-Oberflaeche falsch; natives Ergebnis unberuehrt).
+Versuch: native Pixel auch dann als abgedeckt zaehlen, wenn eine interne
+Abtaststelle darin liegt (Test "Schichten Skala 2" in hw_selftest.c gruen,
+mit dem jetzigen Stand rot). Das ist korrekt, aber zu grob: Dreiecke mit
+gemeinsamer Kante (z. B. die zwei Haelften jedes Rechtecks) teilen dann
+native Pixel, die Schichten vervielfachen sich, Echtzeit bostonius Skala 3
+nur noch 20,1-20,3 Gast-fps (GX-Worker 98-109 MZyklen je Frame statt ~55).
+Richtige Abhilfe: Abdeckung in interner Aufloesung je Abtaststelle fuehren
+(zweites Feld w*s x h*s); Kosten nicht gemessen. Entwurf und Test liegen
+unversioniert im Worktree unter scratch/review-a/.
 
 ## Daily Puzzle / SpotPass-Download (2026-11-27, Branch boss-service, in master a2984da)
 
