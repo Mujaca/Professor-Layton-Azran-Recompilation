@@ -889,7 +889,150 @@ native Pixel, die Schichten vervielfachen sich, Echtzeit bostonius Skala 3
 nur noch 20,1-20,3 Gast-fps (GX-Worker 98-109 MZyklen je Frame statt ~55).
 Richtige Abhilfe: Abdeckung in interner Aufloesung je Abtaststelle fuehren
 (zweites Feld w*s x h*s); Kosten nicht gemessen. Entwurf und Test liegen
-unversioniert im Worktree unter scratch/review-a/.
+unversioniert im Worktree unter scratch/review-a/. Arbeitspaket 13: umgesetzt
+und gemessen, zu teuer (Branch `gpu-rest-hires`, "GPU-Restarbeiten" unten).
+
+## GPU-Restarbeiten (Arbeitspaket 13, 2026-12-02, Branch gpu-rest)
+
+### Teil B: Texturen ueber verzoegerten DisplayTransfers
+
+**Befund** (Diagnose-Build, `HLE_RBTRACE`, bostonius deterministisch): das
+verbliebene `[rbtrace] textur` (bostonius ~100-190 je 5 s ab ~g5600, im
+3D-Dialog ~0,5x je Gast-Frame) ist immer dieselbe Lage: die
+512x1024-RGBA8-Textur `0x1F112280` (Figurenziel samt Bildschirmziel)
+ueberlappt mit ihren letzten Kachelzeilen nur den verzoegerten
+DisplayTransfer (kind 1) ins Bild `0x1F300000` (240x400 RGBA8 -> RGB8, Flip,
+Flags `0x1001`); kein ausstehendes Ziel dabei. tex_pub_probe kannte dafuer
+keinen GPU-Weg und las den Transfer zurueck (Warten auf das Ziel der Liste).
+
+**Umsetzung** (runtime/gpu/hw_d3d11.c, OvPS, `tex_pub_probe`, `xfer_publish`):
+* Ein verzoegerter DisplayTransfer mit RGBA8-Eingang bekommt zusaetzlich eine
+  GPU-Kopie seiner Quelle (`gp`, wie die Ziele).
+* OvPS rechnet ausser Fenster A (Ziel) ein Fenster B: die Bytes des
+  Transferziels wie `gpu_pica_display_transfer_buf` (Ausgabepixel ->
+  Quellpixel mit Flip/Mittelung 1x1, 2x1, 2x2, Kodierung RGBA8/RGB8/RGB565/
+  RGB5A1/RGBA4); nicht beschriebene Bytes und alles andere aus den
+  Gastbytes. Konstanten in einem eigenen Puffer (b1).
+* tex_pub_probe waehlt hoechstens ein Ziel (A) und einen Transfer (B); nur
+  weitere Ergebnisse im Texturbereich werden vorher gelesen (bisher: alles,
+  sobald ein Transfer dabei war). Der Texturslot merkt sich beide Quellen
+  (`ov_id2/ov_ver2`); Lesen/Verwerfen/Stutzen eines Transfers meldet die
+  Texturen ab (pub_post/pub_trim wie bei Zielen).
+* Selbsttest "Transfer-Textur" (tests/hw_selftest.c): sechs Faelle
+  (Formate, Mittelung, Flip, Textur ueber Ziel und Transfer zugleich) gegen
+  den synchronen Ablauf, bitgleich, Quelle und Ziel bleiben ungelesen;
+  absichtlich eingebaute Fehler (Flip, Mittelung, RGB565) schlagen an.
+
+**Ergebnis:** `textur` im 3D-Dialog 0, in bostonius bis g10600 einmal n=4
+(sonst 0; der Rest: eine Textur ueber mehreren Zielen/Transfers zugleich).
+
+**Titel/Menue (Punkt 3 aus ROADMAP 10), untersucht, nicht umgesetzt:** das
+`transfer_quelle`-Lesen (deterministisch ~260-500 je 5 s, 2,4-3,8 s Warten,
+Echtzeit laut WP10 ~330-740 ms je 5 s) kommt von einem TextureCopy
+(Flags `0xC`) des Bildschirmziels `0x1F2A2300` (240x400, 0x5DC00 Bytes) in
+einen 256 Pixel breiten Puffer ab `0x1F52DC00` (Ausgabe 0x1E00 Bytes je
+Kachelzeile + 0x200 Luecke). Direkt danach liest ein DisplayTransfer
+(gekachelt -> gekachelt `0x20`, 2x2-Mittelung, 256x512 ab `0x1F511A00`) diese
+Bytes samt davor liegender Gastbytes, ein zweiter halbiert noch einmal
+(128x256 -> 64x128), danach Texturen (Glanz/Unschaerfe). Versuch: TextureCopy
+verzoegert wie der DisplayTransfer (eigener Eintrag, Kern auf Puffern) -
+bitgleich (Selbsttests), aber das Lesen wandert nur zum folgenden
+DisplayTransfer (`transfer_quelle` gleich oft, Warten gleich), weil dessen
+Quelle teils ein Transfer, teils Gastbytes ist. Ohne Ruecklesen ginge es nur,
+wenn die ganze Kette (TextureCopy, zwei DisplayTransfers mit gemischter
+Quelle, Texturen) auf der GPU liefe (Bytepuffer auf der GPU statt Ziele).
+Titel laeuft mit 60 Gast-fps und ~6 ms GX je Frame; verworfen.
+
+### Messung (Echtzeit, Sperre `scratch/measure.lock`)
+
+RTX 5070 Ti, `--realtime`, `HLE_GXSTAT=1 HLE_RBTRACE=1`, je 1 Lauf, master
+(ceb3c33) und Teil B abwechselnd; Fenster bostonius g9100-10600, 3D-Dialog
+froenborg g4550-6000, Titel g1800-2500 (nur zwei 5-s-Fenster). Gast-fps =
+Mittel (Minimum) je 5 s, GX = belegte Zeit des GX-Workers je Gast-Frame,
+`sperre_ms`/`rueck_ms` = Mittel je 5 s, `textur` = gelesene Texturen
+(Anzahl / Warten) im ganzen Fenster. Waehrend der Laeufe kein fremder
+port.exe und kein Bau (Prozessliste vor/nach jedem Lauf).
+
+| Szene | Stand | Gast-fps | GX ms | sperre_ms | rueck_ms | present max_ms | `textur` |
+|---|---|---|---|---|---|---|---|
+| bostonius Skala 3 | master | 29,9 (29,8) | 16,2 | 49 | 152 | 0 | 678 / 1987 ms |
+| bostonius Skala 3 | B | 29,9 (29,8) | 15,9 | 39 | 0,3 | 12 | 2 / 3 ms |
+| bostonius Skala 1 | master | 28,8 (27,4) | 17,3 | 279 | 288 | 0 | 612 / 3324 ms |
+| bostonius Skala 1 | B | 29,9 (29,8) | 15,5 | 32 | 0 | 0 | 2 / 0 ms |
+| 3D-Dialog Skala 3 | master | 28,0 (27,4) | 27,9 | 318 | 311 | 0 | 775 / 3181 ms |
+| 3D-Dialog Skala 3 | B | 29,9 (29,8) | 24,7 | 59 | 0 | 0 | 0 |
+| Titel Skala 1 | master | 46,7 (44,8) | 12,0 | 897 | 1265 | 0 | (`transfer_quelle` 1376 / 2727 ms) |
+| Titel Skala 1 | B | 52,8 (49,2) | 9,4 | 406 | 764 | 0 | (`transfer_quelle` 1361 / 2945 ms) |
+
+Weitere master-Laeufe bostonius Skala 3 am selben Tag: 29,9 (29,8) bzw. 24,8
+(21,1) Gast-fps mit 494 `textur`-Lesungen und 15,3 s Warten - je nachdem, wie
+schnell die GPU gerade antwortet; mit B 29,9 (29,9) bei `rueck_ms` 0,5. Der
+Titel bleibt bei den gleichen `transfer_quelle`-Lesungen (nicht Teil der
+Aenderung, siehe oben); die Titel-Gast-fps dieser zwei Fenster liegen unter
+den 59,8 frueherer Messungen (anderes Fenster/Auswertung; nicht untersucht)
+und taugen nur zum Vergleich master/B.
+
+### Teil A: Schichten je interner Abtaststelle - korrekt, aber zu teuer
+
+**Befund** (Review WP12, "Offen" oben): die Schicht eines Dreiecks hing nur
+an nativen Pixelmitten; im internen Durchgang (Abtastung bei (k+0,5)/s)
+konnten zwei Dreiecke ohne gemeinsame native Pixelmitte sich eine
+Abtaststelle teilen und in falscher Reihenfolge (bzw. aus derselben
+Momentaufnahme) gezeichnet werden. Selbsttest "Schichten Skala 2/3"
+(Streifen mit nur intern geteilten Abtaststellen, ein Splitter ohne native
+Pixelmitte, 160 Zufallsdreiecke) gegen Einzel-Draws: master 32 bzw. 48
+(Streifen) und 20 bzw. 68 (Zufall) falsche Abtaststellen, Gastbild gleich.
+
+**Unabhaengige Referenz fuer hd-Bilder:** ein Wegwerf-Build, der jedes
+Dreieck mit Shader-Blending in eine eigene Schicht ueber das ganze Ziel legt
+(= Einzel-Draws: vor jedem Dreieck eine Momentaufnahme, die Reihenfolge je
+Abtaststelle ist die der D3D-Draws). Hochskalierte Software-Bilder sind keine
+Referenz (anderes Raster), master auch nicht. Gegen diese Referenz (Skala 3,
+`--every 50`): master hd froenborg 59/89, raetsel1 59/89, titel 34/51,
+froenborg Skala 2 59/89, bostonius (bis g8400, der Rest war im Zeitlimit zu
+langsam) 20/55 gleich; die Abweichungen (2-798 Pixel je Bild) sind genau die
+Reihenfolgefehler.
+
+**Umsetzung** (Branch `gpu-rest-hires`, nicht in `gpu-rest`): bei Skala > 1
+fuehrt cov_layer zusaetzlich die Abdeckung der internen Abtaststellen in den
+skalierten Rasterregeln; Schicht = 1 + Maximum beider, die Momentaufnahme
+des internen Durchgangs deckt beide Rechtecke ab. Damit hd gleich der
+Referenz (Stufe 1): froenborg, raetsel1 (je 89/89), titel 51/51, froenborg
+Skala 2 89/89, bostonius 55/55; Stufe 2 in bostonius Skala 3 bildgleich zu
+Stufe 1 (77/77); native Bilder unveraendert bitgleich. Stufen:
+1. volles Feld w*s x h*s (wie gewuenscht),
+2. kompakt je nativem Pixel: "voll" abgedeckte Pixel nur als Merkbit im
+   nativen Feld (deckt ein Dreieck alle s*s Stellen, liegt die native Mitte
+   >= 1/(2s) Pixel innerhalb seiner Kanten), Kantenpixel als Maske der
+   Stellen + hoechste Schicht; Zeilenspannen ohne Division je Zeile,
+   Zeilenmaxima zum Ueberspringen, Kantenpixel der Abfrage fuer das
+   Markieren gemerkt.
+Zehntausende Zufallsdreiecke (201 Saaten, Skala 2-4, WARP) gegen Einzel-Draws:
+volles Feld 8, kompakte Form 4 einzelne Abtaststellen anders - Faelle, in
+denen das Rastermodell (16.8-Einrasten) und D3D an einer Kante auseinander
+liegen; derselbe Test zeigt das auch fuer den nativen Durchgang von master
+(eine Saat, Gastbild anders als Einzel-Draws). Nicht weiter verfolgt.
+
+**Kosten** (bostonius Schiesspassage g9200-10600, Skala 3, GX-Worker
+MZyklen je Gast-Frame, deterministisch, ohne andere Last):
+
+| Stand | MZyklen/Frame |
+|---|---|
+| master | 60,6 (mit -O2: 59,2) |
+| volles Feld | 125,6 |
+| kompakte Form (Endstand) | 104,0 (mit -O2: 103,7) |
+| nur Einrichten + Zeilenspannen | 73,7 |
+
+Echtzeit (Sperre, je 1 Lauf): Endstand samt Teil B 20,9 Gast-fps (Minimum je
+5 s 9,6), GX 44 ms/Frame; Stufe davor 22,3 Gast-fps; Teil B allein 29,9.
+Die Passage hat ~12 000 verfolgte Dreiecke je Gast-Frame mit im Mittel ~13
+nativen Zeilen; die Mehrkosten liegen in der Arbeit je Zeile und je
+Kantenpixel (Masken), nicht in grossen Flaechen, und -O2 aendert nichts. Das
+Abnahmeziel (~30 Gast-fps bei Skala 3) ist so nicht erreichbar; der Stand
+bleibt auf dem Branch. Moegliche Wege: Rasterizer Ordered Views (D3D11.3,
+Reihenfolge je Abtaststelle auf der GPU statt Schichten) oder die
+Abtaststellen-Abdeckung nur fuer Batches, deren interner Durchgang ueberhaupt
+gezeichnet wird und die sich intern ueberlappen koennen.
 
 ## Daily Puzzle / SpotPass-Download (2026-11-27, Branch boss-service, in master a2984da)
 

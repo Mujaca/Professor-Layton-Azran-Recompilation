@@ -249,6 +249,31 @@ Ab M4 sind Bildvergleiche zulässig, vorher nicht.
     eine Abdeckung je interner Abtaststelle (docs/GAME_NOTES.md).
     Rest: Ruecklesen `textur` (Figurentextur reicht in einen verzoegerten
     DisplayTransfer), docs/GAME_NOTES.md "Alpha-Ueberlagerungen".
+13. **GPU-Restarbeiten** (vom Nutzer beauftragt 2026-12-02, Folge aus
+    Arbeitspaket 10/12): A. Schichtreihenfolge bei Skala > 1 (Abdeckung je
+    interner Abtaststelle), B. restliche synchrone GPU-Wartestellen
+    (`textur` in bostonius und im 3D-Dialog, TextureCopy/DMA im Titel).
+    Stand 2026-12-02 (Branch gpu-rest): B umgesetzt fuer die Texturen: ein
+    verzoegerter DisplayTransfer behaelt eine GPU-Kopie seiner Quelle, Texturen
+    ueber seinem Ziel rechnen die Bytes im Shader (OvPS, Fenster B) statt
+    zurueckzulesen. `textur` im 3D-Dialog 0 (vorher ~0,5x je Gast-Frame), in
+    bostonius bis g10600 einmal n=4 (vorher ~100-190 je 5 s). Echtzeit
+    master/B Gast-fps Mittel (Minimum je 5 s), `rueck_ms` je 5 s: bostonius
+    Skala 3 29,9 (29,8) / 29,9 (29,8), 152 / 0,3 (ein weiterer master-Lauf
+    24,8 (21,1) bei langsam antwortender GPU); bostonius Skala 1 28,8 (27,4) /
+    29,9 (29,8), 288 / 0; 3D-Dialog Skala 3 28,0 (27,4) / 29,9 (29,8), 311 / 0;
+    GX je Gast-Frame -0,3 bis -3,2 ms.
+    Native und hd-Bilder bitgleich zu master (froenborg, raetsel1, titel je
+    Skala 1 und 3, froenborg Skala 2, bostonius Skala 1, 2 und 3,
+    Software-Renderer, Raetsel-Lauf 150/150), M9-Werte damit unveraendert.
+    Titel (TextureCopy -> zwei DisplayTransfers -> Texturen): untersucht, ein
+    verzoegerter TextureCopy verschiebt das Lesen nur; verworfen
+    (docs/GAME_NOTES.md "GPU-Restarbeiten"). A umgesetzt und gegen eine
+    Einzel-Draw-Referenz gepruefte hd-Bilder (froenborg/raetsel1 je 89/89
+    statt 59/89), aber der GX-Worker braucht bei Skala 3 ~104 statt ~61
+    MZyklen je Frame, Echtzeit bostonius Skala 3 ~21 statt ~30 Gast-fps:
+    Abnahmeziel nicht erreichbar, Stand nur auf Branch `gpu-rest-hires`
+    (nicht gemergt).
 
 ## Frontier-Verlauf
 

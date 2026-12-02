@@ -260,8 +260,10 @@ typedef struct {
      * nicht zurueckgelesenes Ziel ueberlappen, stammen aus dessen GPU-Kopie
      * (HwPub ov_id im Stand ov_ver); hash/src beschreiben dort die (wegen des
      * Seitenschutzes unveraenderten) alten Gastbytes. force_full: der naechste
-     * Upload dekodiert alles neu (Ergebnis verworfen, Gastbytes ungleich). */
-    unsigned long long ov_id, ov_ver;
+     * Upload dekodiert alles neu (Ergebnis verworfen, Gastbytes ungleich).
+     * ov_id2/ov_ver2 (Arbeitspaket 13): zweite Quelle, ein verzoegerter
+     * DisplayTransfer (Fenster B in tex_overlay). */
+    unsigned long long ov_id, ov_ver, ov_id2, ov_ver2;
     int force_full;
 } HwTexSlot;
 
@@ -416,10 +418,12 @@ static int hw_publish_l(void);
 static void pub_release_all(void);
 static int g_pub_used;               /* lebende HwPub-Eintraege */
 static int tex_pub_probe(const HwDrawState *st, const HwTexture *t, unsigned long long *id,
-                         unsigned long long *ver);
+                         unsigned long long *ver, unsigned long long *id2,
+                         unsigned long long *ver2);
 static int tex_overlay(HwTexSlot *s, const HwDrawState *st, const HwTexture *t,
-                       unsigned long long id);
+                       unsigned long long id, unsigned long long id2);
 static ID3D11PixelShader *g_ov_ps;   /* OvPS (tex_overlay) */
+static ID3D11Buffer *g_ov_cb;        /* OvCB (b1): Fenster B, Arbeitspaket 13 */
 static void pool_release_all(void);
 static void ov_release(void);
 static unsigned long long pub_transfer_at(const unsigned char *dst);
@@ -2727,8 +2731,8 @@ static void bind_textures(const HwDrawState *st)
            des Ergebnisses (tex_overlay, bitgleich zum Dekodieren der
            zurueckgelesenen Bytes); sonst wie bisher zuerst lesen. */
         {
-            unsigned long long oid = 0, over = 0;
-            int pr = g_pub_used ? tex_pub_probe(st, t, &oid, &over) : 0;
+            unsigned long long oid = 0, over = 0, oid2 = 0, over2 = 0;
+            int pr = g_pub_used ? tex_pub_probe(st, t, &oid, &over, &oid2, &over2) : 0;
             int up = 0;
             if (pr < 0) {
                 pub_access_l(st->guest_mem + t->offset, t->bytes, 0, "textur");
@@ -2748,6 +2752,7 @@ static void bind_textures(const HwDrawState *st)
                 s->gen_seen = st->tex_generation;
                 s->stale = 0;
                 s->ov_id = s->ov_ver = 0;
+                s->ov_id2 = s->ov_ver2 = 0;
                 s->force_full = 0;
                 g_tex_upload_key++;
                 up = 1;
@@ -2755,13 +2760,15 @@ static void bind_textures(const HwDrawState *st)
                 s = &g_texcache[idx];
                 /* Overlay eines Ergebnisses, das nicht mehr ansteht (pub_post
                    hat es nicht abgemeldet, z. B. pub_release_all): alles neu. */
-                if (pr == 0 && s->ov_id != 0ull && !pub_live(s->ov_id)) {
-                    s->ov_id = 0;
+                if (pr == 0 && ((s->ov_id != 0ull && !pub_live(s->ov_id)) ||
+                                (s->ov_id2 != 0ull && !pub_live(s->ov_id2)))) {
+                    s->ov_id = s->ov_id2 = 0;
                     s->force_full = 1;
                 }
                 if (s->gen_seen != st->tex_generation || s->stale ||
                     s->list_seen != g_list_serial || s->force_full ||
-                    (pr > 0 && (s->ov_id != oid || s->ov_ver != over))) {
+                    (pr > 0 && (s->ov_id != oid || s->ov_ver != over ||
+                                s->ov_id2 != oid2 || s->ov_ver2 != over2))) {
                     unsigned long long th = tex_diag_on() ? hw_now_us() : 0ull;
                     uint64_t h = fnv1a(gv(st->guest_mem + t->offset), t->bytes);
                     if (th) g_dg_hash_us += hw_now_us() - th;
@@ -2786,17 +2793,20 @@ static void bind_textures(const HwDrawState *st)
                     s->stale = 0;
                 }
             }
-            if (pr > 0 && (up || s->ov_id != oid || s->ov_ver != over)) {
-                if (tex_overlay(s, st, t, oid)) {
+            if (pr > 0 && (up || s->ov_id != oid || s->ov_ver != over ||
+                           s->ov_id2 != oid2 || s->ov_ver2 != over2)) {
+                if (tex_overlay(s, st, t, oid, oid2)) {
                     s->ov_id = oid;
                     s->ov_ver = over;
+                    s->ov_id2 = oid2;
+                    s->ov_ver2 = over2;
                 } else {
                     /* GPU-Weg nicht moeglich: wie bisher lesen, neu dekodieren. */
                     pub_access_l(st->guest_mem + t->offset, t->bytes, 0, "textur");
                     free(s->src);
                     s->src = NULL;
                     s->src_len = 0;
-                    s->ov_id = 0;
+                    s->ov_id = s->ov_id2 = 0;
                     if (!texslot_upload(s, st, t)) {
                         texslot_release(s);
                         continue;
@@ -2882,23 +2892,68 @@ static const char *k_hlsl_util =
     "  return float4(c) / 255.0;\n"
     "}\n"
     /* OvPS (tex_overlay): Kachelzeilen einer RGBA8/RGB8-Textur, deren Bytes
-       teils in einem ausstehenden RGBA8-Ziel liegen. u0 = (Texturbreite,
-       Format, Bytes je Texel, Byteabstand Zeilenanfang - Zielanfang),
-       u1 = (Fensterende, Zielbreite, Zielhoehe, Fensteranfang), Fenster ab
-       Zielanfang (pub_trim). Ziel-Byte rel im Fenster: Pixel rel/4
-       in Morton-Kacheln (Umkehrung von color_to_guest), Kanal rel%4 in der
-       Gastreihenfolge A, B, G, R; Zeile yp liegt in D3D bei h-1-yp. Sonst
-       das Gastbyte aus uraw. Dekodieren wie gpu_pica_decode_texel. */
+       teils in ausstehenden Ergebnissen liegen. Fenster A: ein RGBA8-Ziel
+       (GPU-Kopie usrc). u0 = (Texturbreite, Format, Bytes je Texel,
+       Byteabstand Zeilenanfang - Zielanfang), u1 = (Fensterende, Zielbreite,
+       Zielhoehe, Fensteranfang), Fenster ab Zielanfang (pub_trim). Ziel-Byte
+       rel im Fenster: Pixel rel/4 in Morton-Kacheln (Umkehrung von
+       color_to_guest), Kanal rel%4 in der Gastreihenfolge A, B, G, R; Zeile yp
+       liegt in D3D bei h-1-yp. Fenster B (Arbeitspaket 13): ein verzoegerter
+       DisplayTransfer (gekachelt -> linear, RGBA8-Eingang) mit GPU-Kopie
+       seiner Quelle (usrc2, ein RGBA8-Ziel): u2 = (Byteabstand Zeilenanfang -
+       Transferziel, Fensterende, Fensteranfang, 1 = vorhanden), u3 =
+       (Quellbreite, Quellhoehe, Quelloffset im Ziel), u4 = (Ausgangsformat,
+       Flip, Scaling), u5 = (Ausgabebreite >> hs, -hoehe >> vs,
+       Eingangsbreite). Das Byte rechnet derselbe Ablauf wie
+       gpu_pica_display_transfer_buf (Quellpixel, Mittelung, Kodierung);
+       Bytes, die der Transfer nicht schreibt, und alle anderen kommen aus den
+       Gastbytes (uraw). Dekodieren wie gpu_pica_decode_texel. */
     "ByteAddressBuffer uraw : register(t3);\n"
+    "Texture2D<float4> usrc2 : register(t4);\n"
+    "cbuffer OvCB : register(b1) { uint4 u2; uint4 u3; uint4 u4; uint4 u5; };\n"
+    "uint tgt_byte(Texture2D<float4> t, uint tw, uint th, uint rel) {\n"
+    "  uint P = rel >> 2, ch = rel & 3u, m = P & 63u, tl = P >> 6;\n"
+    "  uint tpr = tw >> 3;\n"
+    "  uint x = (tl % tpr) * 8u + ((m & 1u) | ((m >> 1) & 2u) | ((m >> 2) & 4u));\n"
+    "  uint yp = (tl / tpr) * 8u + (((m >> 1) & 1u) | ((m >> 2) & 2u) | ((m >> 3) & 4u));\n"
+    "  uint4 px = (uint4)round(t.Load(int3((int)x, (int)th - 1 - (int)yp, 0)) * 255.0);\n"
+    "  return ch == 0u ? px.a : (ch == 1u ? px.b : (ch == 2u ? px.g : px.r));\n"
+    "}\n"
+    /* RGBA8-Quellpixel ab Byte o der Transferquelle (p_decode_pixel Format 0) */
+    "uint4 b_pix(uint o) {\n"
+    "  return uint4(tgt_byte(usrc2, u3.x, u3.y, o + 3u), tgt_byte(usrc2, u3.x, u3.y, o + 2u),\n"
+    "               tgt_byte(usrc2, u3.x, u3.y, o + 1u), tgt_byte(usrc2, u3.x, u3.y, o));\n"
+    "}\n"
+    /* Byte rel des Transferziels; 256 = vom Transfer nicht beschrieben */
+    "uint dt_byte(uint rel) {\n"
+    "  uint f = u4.x, bpp = f == 0u ? 4u : (f == 1u ? 3u : 2u);\n"
+    "  uint P = rel / bpp, ch = rel - P * bpp, ow = u5.x, oh = u5.y;\n"
+    "  if (P >= ow * oh) return 256u;\n"
+    "  uint x = P % ow, oy = P / ow;\n"
+    "  uint y = u4.y != 0u ? oh - oy - 1u : oy;\n"
+    "  uint hs = u4.z != 0u ? 1u : 0u, vs = u4.z == 2u ? 1u : 0u;\n"
+    "  uint ix = x << hs, iy = y << vs;\n"
+    "  uint mo = (ix & 1u) | ((ix & 2u) << 1) | ((ix & 4u) << 2) |\n"
+    "            ((iy & 1u) << 1) | ((iy & 2u) << 2) | ((iy & 4u) << 3);\n"
+    "  uint so = u3.z + (mo + (ix >> 3) * 64u) * 4u + (iy & ~7u) * u5.z * 4u;\n"
+    "  uint4 c = b_pix(so);\n"
+    "  if (u4.z == 1u) c = (c + b_pix(so + 4u)) / 2u;\n"
+    "  else if (u4.z == 2u) c = (c + b_pix(so + 4u) + b_pix(so + 8u) + b_pix(so + 12u)) / 4u;\n"
+    "  uint v;\n"
+    "  if (f == 0u) return ch == 0u ? c.a : (ch == 1u ? c.b : (ch == 2u ? c.g : c.r));\n"
+    "  if (f == 1u) return ch == 0u ? c.b : (ch == 1u ? c.g : c.r);\n"
+    "  if (f == 2u) v = ((c.r >> 3) << 11) | ((c.g >> 2) << 5) | (c.b >> 3);\n"
+    "  else if (f == 3u) v = ((c.r >> 3) << 11) | ((c.g >> 3) << 6) | ((c.b >> 3) << 1) | (c.a >> 7);\n"
+    "  else v = ((c.r >> 4) << 12) | ((c.g >> 4) << 8) | ((c.b >> 4) << 4) | (c.a >> 4);\n"
+    "  return ch == 0u ? (v & 0xFFu) : (v >> 8);\n"
+    "}\n"
     "uint ov_byte(int b) {\n"
     "  int rel = b + asint(u0.w);\n"
-    "  if (rel >= (int)u1.w && rel < (int)u1.x) {\n"
-    "    uint P = (uint)rel >> 2, ch = (uint)rel & 3u, m = P & 63u, tl = P >> 6;\n"
-    "    uint tpr = u1.y >> 3;\n"
-    "    uint x = (tl % tpr) * 8u + ((m & 1u) | ((m >> 1) & 2u) | ((m >> 2) & 4u));\n"
-    "    uint yp = (tl / tpr) * 8u + (((m >> 1) & 1u) | ((m >> 2) & 2u) | ((m >> 3) & 4u));\n"
-    "    uint4 px = (uint4)round(usrc.Load(int3((int)x, (int)u1.z - 1 - (int)yp, 0)) * 255.0);\n"
-    "    return ch == 0u ? px.a : (ch == 1u ? px.b : (ch == 2u ? px.g : px.r));\n"
+    "  if (rel >= (int)u1.w && rel < (int)u1.x) return tgt_byte(usrc, u1.y, u1.z, (uint)rel);\n"
+    "  int r2 = b + asint(u2.x);\n"
+    "  if (u2.w != 0u && r2 >= (int)u2.z && r2 < (int)u2.y) {\n"
+    "    uint v = dt_byte((uint)r2);\n"
+    "    if (v < 256u) return v;\n"
     "  }\n"
     "  return (uraw.Load((uint)b & ~3u) >> (((uint)b & 3u) * 8u)) & 0xFFu;\n"
     "}\n"
@@ -2959,6 +3014,15 @@ static int util_init(void)
     if (!g_up_ps || !g_upd_ps || !g_ups_ps || !g_dt_ps) return 0;
     /* Optional (ohne: Texturen ueber ausstehenden Zielen werden gelesen). */
     g_ov_ps = util_ps("OvPS");
+    {
+        D3D11_BUFFER_DESC ob;
+        memset(&ob, 0, sizeof(ob));
+        ob.ByteWidth = 64;
+        ob.Usage = D3D11_USAGE_DYNAMIC;
+        ob.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        ob.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(ID3D11Device_CreateBuffer(g_dev, &ob, NULL, &g_ov_cb))) g_ov_cb = NULL;
+    }
     memset(&bd, 0, sizeof(bd));
     bd.ByteWidth = 32;
     bd.Usage = D3D11_USAGE_DYNAMIC;
@@ -3005,6 +3069,7 @@ static void util_release(void)
     if (g_ups_ps) { ID3D11PixelShader_Release(g_ups_ps); g_ups_ps = NULL; }
     if (g_dt_ps) { ID3D11PixelShader_Release(g_dt_ps); g_dt_ps = NULL; }
     if (g_ov_ps) { ID3D11PixelShader_Release(g_ov_ps); g_ov_ps = NULL; }
+    if (g_ov_cb) { ID3D11Buffer_Release(g_ov_cb); g_ov_cb = NULL; }
     if (g_util_cb) { ID3D11Buffer_Release(g_util_cb); g_util_cb = NULL; }
     if (g_dss_upd) { ID3D11DepthStencilState_Release(g_dss_upd); g_dss_upd = NULL; }
     for (i = 0; i < 8; i++)
@@ -4485,7 +4550,7 @@ typedef struct {
     ID3D11ShaderResourceView *srv;  /* nur GPU-Kopien */
     int w, h, staging, used;
 } HwPoolTex;
-#define HW_POOL_N 24
+#define HW_POOL_N 40
 static HwPoolTex g_pool[HW_POOL_N];
 
 typedef struct {
@@ -4498,7 +4563,8 @@ typedef struct {
     unsigned char *mem;             /* Gastbytes des Teils (Hauptansicht) */
     uint32_t len;
     ID3D11Texture2D *stage;         /* AddRef (kind 1: aus dem Pool, sp) */
-    HwPoolTex *gp, *sp;             /* GPU-Kopie (kind 0 Farbe), Staging (kind 1) */
+    HwPoolTex *gp, *sp;             /* GPU-Kopie (kind 0 Farbe; kind 1: der
+                                       Quelle, fuer tex_overlay), Staging (kind 1) */
     uint32_t dt_in, dt_out, dt_flags, dt_soff;  /* kind 1: Register, Quelloffset */
     uintptr_t plo, phi;             /* geschuetzte Seiten (nur asynchron) */
     uint32_t dlo, dhi;              /* veraenderte Bytes [dlo, dhi) ab mem */
@@ -4806,8 +4872,8 @@ static void tex_forget_overlay(unsigned long long id)
     int i;
     for (i = 0; i < HW_TEX_CACHE_N; i++) {
         HwTexSlot *s = &g_texcache[i];
-        if (!s->valid || s->ov_id != id) continue;
-        s->ov_id = 0;
+        if (!s->valid || (s->ov_id != id && s->ov_id2 != id)) continue;
+        s->ov_id = s->ov_id2 = 0;
         s->force_full = 1;
         s->stale = 1;
     }
@@ -4817,6 +4883,8 @@ static void pub_post(HwPub *e, int resolved)
 {
     int i, p = e->part;
     if (e->kind == 1) {
+        /* Texturen mit Bytes aus dem Transfer (Fenster B): neu dekodieren. */
+        tex_forget_overlay(e->id);
         /* Anzeigeflaeche des verzoegerten Transfers: ab jetzt per Hash der
            Gastbytes pruefen bzw. (verworfen) ungueltig. */
         for (i = 0; i < HW_DISP_N; i++) {
@@ -4946,7 +5014,7 @@ static int pub_trim(HwPub *e, uintptr_t lo, uintptr_t hi)
     if (!e->trim) {
         pub_post(e, 0);
         e->trim = 1;
-    } else if (e->kind == 0 && e->part == 0) {
+    } else if (e->part == 0) {
         /* Jedes weitere Stutzen: Texturzeilen ausserhalb des neuen Fensters
            stammen noch aus der GPU-Kopie. */
         tex_forget_overlay(e->id);
@@ -5206,30 +5274,17 @@ static unsigned long long pub_add(int part, ID3D11Texture2D *stage, ID3D11Textur
 }
 
 /* ---- GPU-DisplayTransfer (Folgeschritt, siehe "Veroeffentlichen") ------ */
-static int dt_defer_l(const unsigned char *src, uint64_t ni, const unsigned char *dst,
-                      uint64_t no, uint32_t in_size, uint32_t out_size, uint32_t flags)
+/* Quelle [slo, shi) eines Transfers: genau ein lebender Eintrag ueberlappt
+ * sie, er ist ein RGBA8-Farbergebnis mit GPU-Kopie, hat dort etwas veraendert
+ * (sonst stimmen die Gastbytes schon: alter Weg), die ganze Quelle liegt in
+ * seinem Fenster (gestutzte Eintraege: ausserhalb stehen andere Bytes als in
+ * der GPU-Kopie) und das Ziel [dlo, dhi) ueberlappt ihn nicht. */
+static HwPub *xfer_source(const unsigned char *slo, const unsigned char *shi,
+                          const unsigned char *dlo, const unsigned char *dhi)
 {
-    const uint32_t in_w = in_size & 0xFFFFu, in_h = (in_size >> 16) & 0xFFFFu;
-    const uint32_t out_w = out_size & 0xFFFFu, out_h = (out_size >> 16) & 0xFFFFu;
-    const uint32_t ib = fb_fmt_bpp((flags >> 8) & 7u), ob = fb_fmt_bpp((flags >> 12) & 7u);
-    const uint32_t scaling = (flags >> 24) & 3u;
-    HwPub *q = NULL, *e = NULL;
-    HwPoolTex *sp;
-    const unsigned char *slo = src, *shi = src + ni, *dlo = dst, *dhi = dst + no;
+    HwPub *q = NULL;
     size_t need;
     int i, n = 0;
-
-    if (!g_ready || g_gm_alias == NULL || g_pub_used == 0) return 0;
-    /* Nur der gekachelte -> lineare Standardfall ohne Flip+Crop; dann liest
-       der Kern nur [src, src + in_w*in_h*ib) und schreibt genau
-       [dst, dst + (out_w>>hs)*(out_h>>vs)*ob) (ganze Kacheln, out <= in). */
-    if ((flags & (8u | 2u | 0x20u)) != 0u || ((flags & 1u) && (flags & 4u)) || scaling > 2u ||
-        ib == 0u || ob == 0u || in_w == 0u || in_h == 0u || out_w == 0u || out_h == 0u ||
-        (in_w & 7u) != 0u || (in_h & 7u) != 0u || out_w > in_w || out_h > in_h)
-        return 0;
-    if (ni != (uint64_t)in_w * in_h * ib || no != (uint64_t)out_w * out_h * ob) return 0;
-    /* Quelle: genau ein lebender Eintrag ueberlappt sie, und er hat dort
-       etwas veraendert (sonst stimmen die Gastbytes schon: alter Weg). */
     for (i = 0; i < HW_PUB_N; i++) {
         HwPub *f = &g_pub[i];
         if (!f->used || !(f->mem + f->wlo < shi && slo < f->mem + f->whi)) continue;
@@ -5238,18 +5293,31 @@ static int dt_defer_l(const unsigned char *src, uint64_t ni, const unsigned char
     }
     if (n != 1 || q->kind != 0 || q->part != 0 || q->gp == NULL || q->dhi <= q->dlo ||
         !(q->mem + q->dlo < shi && slo < q->mem + q->dhi))
-        return 0;
-    /* Ganze Quelle im Fenster (gestutzte Eintraege: ausserhalb stehen andere
-       Bytes als in der GPU-Kopie). */
-    if (slo < q->mem + q->wlo || shi > q->mem + q->whi) return 0;
-    if (dlo < q->mem + q->len && q->mem < dhi) return 0;          /* Ziel != Quelle */
+        return NULL;
+    if (slo < q->mem + q->wlo || shi > q->mem + q->whi) return NULL;
+    if (dlo < q->mem + q->len && q->mem < dhi) return NULL;       /* Ziel != Quelle */
     need = (size_t)q->w * (size_t)q->h * 4u;
     if (g_dt_cap < need) {
         unsigned char *b = (unsigned char *)realloc(g_dt_buf, need);
-        if (b == NULL) return 0;
+        if (b == NULL) return NULL;
         g_dt_buf = b;
         g_dt_cap = need;
     }
+    return q;
+}
+
+/* Verzoegerten DisplayTransfer (kind 1) aus der Quelle q ueber [dst, dst+no)
+ * veroeffentlichen; r0..r2 = Register (dt_in/dt_out/dt_flags). gpu_copy:
+ * zusaetzlich eine GPU-Kopie der Quelle, aus der tex_overlay die Zielbytes
+ * rechnen kann (Arbeitspaket 13). */
+static int xfer_publish(HwPub *q, const unsigned char *src, const unsigned char *dst,
+                        uint64_t no, uint32_t r0, uint32_t r1, uint32_t r2, int gpu_copy)
+{
+    const int kind = 1;
+    const unsigned char *dlo = dst, *dhi = dst + no;
+    HwPub *e = NULL;
+    HwPoolTex *sp;
+    int i;
     /* Ziel: fruehere Ergebnisse dort. Ein gleicher verzoegerter Transfer
        (gleiches Ziel, gleiche Register) wird vollstaendig ueberschrieben und
        faellt weg (erst nach dem Schutz des neuen, siehe unten); alles andere
@@ -5257,8 +5325,8 @@ static int dt_defer_l(const unsigned char *src, uint64_t ni, const unsigned char
     for (i = 0; i < HW_PUB_N; i++) {
         HwPub *f = &g_pub[i];
         if (!f->used || f == q || !(f->mem + f->wlo < dhi && dlo < f->mem + f->whi)) continue;
-        if (f->kind == 1 && !f->trim && f->mem == dst && f->len == no && f->dt_in == in_size &&
-            f->dt_out == out_size && f->dt_flags == flags)
+        if (f->kind == kind && !f->trim && f->mem == dst && f->len == no && f->dt_in == r0 &&
+            f->dt_out == r1 && f->dt_flags == r2)
             continue;
         pub_resolve(f, "transfer_ziel");
     }
@@ -5272,7 +5340,7 @@ static int dt_defer_l(const unsigned char *src, uint64_t ni, const unsigned char
                                      (ID3D11Resource *)q->gp->tex);
     memset(e, 0, sizeof(*e));
     e->used = 1;
-    e->kind = 1;
+    e->kind = kind;
     e->part = 0;
     e->id = g_pub_next++;
     e->ver = 1;
@@ -5284,9 +5352,15 @@ static int dt_defer_l(const unsigned char *src, uint64_t ni, const unsigned char
     e->whi = (uint32_t)no;
     e->stage = sp->tex;
     e->sp = sp;
-    e->dt_in = in_size;
-    e->dt_out = out_size;
-    e->dt_flags = flags;
+    if (gpu_copy) {
+        e->gp = pool_get(q->w, q->h, 0);
+        if (e->gp != NULL)
+            ID3D11DeviceContext_CopyResource(g_ctx, (ID3D11Resource *)e->gp->tex,
+                                             (ID3D11Resource *)q->gp->tex);
+    }
+    e->dt_in = r0;
+    e->dt_out = r1;
+    e->dt_flags = r2;
     e->dt_soff = (uint32_t)(src - q->mem);
     e->dlo = 0;
     e->dhi = (uint32_t)no;
@@ -5299,12 +5373,38 @@ static int dt_defer_l(const unsigned char *src, uint64_t ni, const unsigned char
        vom neuen Eintrag gedeckt und bleiben geschuetzt (pub_page_covered). */
     for (i = 0; i < HW_PUB_N; i++) {
         HwPub *f = &g_pub[i];
-        if (f->used && f != e && f->kind == 1 && !f->trim && f->mem == dst && f->len == no)
+        if (f->used && f != e && f->kind == kind && !f->trim && f->mem == dst && f->len == no)
             pub_drop(f);
     }
     ID3D11DeviceContext_Flush(g_ctx);
     if (rbt_on()) { g_rb_pub++; g_rb_dt++; rbt_report(); }
     return 1;
+}
+
+static int dt_defer_l(const unsigned char *src, uint64_t ni, const unsigned char *dst,
+                      uint64_t no, uint32_t in_size, uint32_t out_size, uint32_t flags)
+{
+    const uint32_t in_w = in_size & 0xFFFFu, in_h = (in_size >> 16) & 0xFFFFu;
+    const uint32_t out_w = out_size & 0xFFFFu, out_h = (out_size >> 16) & 0xFFFFu;
+    const uint32_t ib = fb_fmt_bpp((flags >> 8) & 7u), ob = fb_fmt_bpp((flags >> 12) & 7u);
+    const uint32_t scaling = (flags >> 24) & 3u;
+    HwPub *q;
+
+    if (!g_ready || g_gm_alias == NULL || g_pub_used == 0) return 0;
+    /* Nur der gekachelte -> lineare Standardfall ohne Flip+Crop; dann liest
+       der Kern nur [src, src + in_w*in_h*ib) und schreibt genau
+       [dst, dst + (out_w>>hs)*(out_h>>vs)*ob) (ganze Kacheln, out <= in). */
+    if ((flags & (8u | 2u | 0x20u)) != 0u || ((flags & 1u) && (flags & 4u)) || scaling > 2u ||
+        ib == 0u || ob == 0u || in_w == 0u || in_h == 0u || out_w == 0u || out_h == 0u ||
+        (in_w & 7u) != 0u || (in_h & 7u) != 0u || out_w > in_w || out_h > in_h)
+        return 0;
+    if (ni != (uint64_t)in_w * in_h * ib || no != (uint64_t)out_w * out_h * ob) return 0;
+    q = xfer_source(src, src + ni, dst, dst + no);
+    if (q == NULL) return 0;
+    /* GPU-Kopie fuer Texturen ueber dem Ziel nur bei RGBA8-Eingang (OvPS
+       dekodiert die Quellpixel als RGBA8). */
+    return xfer_publish(q, src, dst, no, in_size, out_size, flags,
+                        ((flags >> 8) & 7u) == 0u);
 }
 
 /* Id des lebenden verzoegerten Transfers mit Ziel dst (0 = keiner). */
@@ -5329,36 +5429,53 @@ int hw_display_transfer_defer(const unsigned char *src, uint64_t ni, const unsig
 }
 
 /* ---- Texturen aus ausstehenden Zielen (Folgeschritt) -------------------- */
+/* Kann OvPS die Bytes von f rechnen? Fenster A: RGBA8-Farbergebnis mit
+ * GPU-Kopie; Fenster B (Arbeitspaket 13): verzoegerter DisplayTransfer mit
+ * GPU-Kopie der Quelle. */
+static int ov_kind_a(const HwPub *f) { return f->kind == 0 && f->part == 0 && f->gp != NULL; }
+static int ov_kind_b(const HwPub *f) { return f->kind == 1 && f->gp != NULL; }
+
 /* Welche ausstehenden Ergebnisse betrifft die Textur t? 0 = keins mit
- * veraenderten Bytes im Bereich (Gastbytes stimmen), 1 = genau eins, das
- * tex_overlay bedienen kann (*id/*ver), -1 = zuerst zuruecklesen. */
+ * veraenderten Bytes im Bereich (Gastbytes stimmen), 1 = hoechstens ein
+ * Ziel (id/ver) und hoechstens ein verzoegerter Transfer (id2/ver2),
+ * die tex_overlay bedienen kann (0 = keins), -1 = zuerst zuruecklesen.
+ * Weitere Ergebnisse im Bereich werden vorher gelesen ("textur"). */
 static int tex_pub_probe(const HwDrawState *st, const HwTexture *t, unsigned long long *id,
-                         unsigned long long *ver)
+                         unsigned long long *ver, unsigned long long *id2,
+                         unsigned long long *ver2)
 {
     const unsigned char *lo = st->guest_mem + t->offset, *hi = lo + t->bytes;
-    HwPub *q = NULL;
-    int i, nc = 0, nx = 0;
-    int fmt_ok = g_ov_ps != NULL && t->format <= 1u && t->width != 0u && t->height != 0u &&
-                 (t->width & 7u) == 0u && (t->height & 7u) == 0u && t->width <= 4096u;
+    HwPub *qa = NULL, *qb = NULL;
+    int i, n = 0;
+    int fmt_ok = g_ov_ps != NULL && g_ov_cb != NULL && t->format <= 1u && t->width != 0u &&
+                 t->height != 0u && (t->width & 7u) == 0u && (t->height & 7u) == 0u &&
+                 t->width <= 4096u;
     for (i = 0; i < HW_PUB_N; i++) {
         HwPub *f = &g_pub[i];
         if (!f->used || f->dhi <= f->dlo) continue;
         if (!(f->mem + f->dlo < hi && lo < f->mem + f->dhi)) continue;
-        if (fmt_ok && f->kind == 0 && f->part == 0 && f->gp != NULL) { nc++; q = f; }
-        else nx++;
+        n++;
+        if (!fmt_ok) continue;
+        if (qa == NULL && ov_kind_a(f)) qa = f;
+        else if (qb == NULL && ov_kind_b(f)) qb = f;
     }
-    if (nc == 0 && nx == 0) return 0;
-    if (nc != 1) return -1;
-    /* Weitere Ergebnisse im Bereich, die die GPU nicht liefern kann (z. B. ein
-       verzoegerter Transfer hinter dem Figurenziel, das das Spiel als
-       512x1024-Textur sampelt): nur diese zuerst in den Gast. */
-    for (i = 0; nx != 0 && i < HW_PUB_N; i++) {
+    if (n == 0) return 0;
+    if (qa == NULL && qb == NULL) return -1;
+    /* Die Fenster duerfen sich nicht ueberlappen (OvPS nimmt A zuerst). */
+    if (qa != NULL && qb != NULL &&
+        qa->mem + qa->wlo < qb->mem + qb->whi && qb->mem + qb->wlo < qa->mem + qa->whi)
+        qb = NULL;
+    /* Weitere Ergebnisse im Bereich, die die GPU hier nicht liefern kann:
+       nur diese zuerst in den Gast. */
+    for (i = 0; i < HW_PUB_N; i++) {
         HwPub *f = &g_pub[i];
-        if (!f->used || f == q || f->dhi <= f->dlo) continue;
+        if (!f->used || f == qa || f == qb || f->dhi <= f->dlo) continue;
         if (f->mem + f->dlo < hi && lo < f->mem + f->dhi) pub_resolve(f, "textur");
     }
-    *id = q->id;
-    *ver = q->ver;
+    *id = qa ? qa->id : 0ull;
+    *ver = qa ? qa->ver : 0ull;
+    *id2 = qb ? qb->id : 0ull;
+    *ver2 = qb ? qb->ver : 0ull;
     return 1;
 }
 
@@ -5379,26 +5496,49 @@ static void ov_release(void)
     g_ov_tmp_w = g_ov_tmp_h = 0;
 }
 
-/* Kachelzeilen der Textur t, die das Ergebnis id ueberlappen, auf der GPU
- * neu rechnen (OvPS): je Texelbyte aus der GPU-Kopie des Ziels bzw. aus den
- * Gastbytes (uraw), dekodiert wie hw_tex_decode_rows. Vorher hat
- * texslot_upload das ganze Bild aus den (alten) Gastbytes geladen. */
+/* Kachelzeilen der Textur t, die die Ergebnisse id (Ziel, Fenster A) bzw. id2
+ * (verzoegerter DisplayTransfer, Fenster B) ueberlappen, auf der GPU neu rechnen
+ * (OvPS): je Texelbyte aus der GPU-Kopie des Ziels, aus dem Transfer (aus der
+ * GPU-Kopie seiner Quelle gerechnet) bzw. aus den Gastbytes (uraw), dekodiert
+ * wie hw_tex_decode_rows. Vorher hat texslot_upload das ganze Bild aus den
+ * (alten) Gastbytes geladen. 0 = nicht moeglich (Aufrufer liest zurueck). */
 static int tex_overlay(HwTexSlot *s, const HwDrawState *st, const HwTexture *t,
-                       unsigned long long id)
+                       unsigned long long id, unsigned long long id2)
 {
-    HwPub *q = NULL;
-    const unsigned char *tex = st->guest_mem + t->offset, *a, *b;
+    HwPub *q = NULL, *q2 = NULL;
+    const unsigned char *tex = st->guest_mem + t->offset, *a = NULL, *b = NULL;
+    const unsigned char *tend;
     uint32_t bpp = t->format == 0u ? 4u : 3u;
     uint32_t th = t->height / 8u, strip = (t->width / 8u) * 64u * bpp, r0, r1, rows, nbytes;
-    uint32_t u[8];
+    uint32_t u[8], v[16];
     D3D11_BOX box;
+    D3D11_MAPPED_SUBRESOURCE map;
     int i;
-    for (i = 0; i < HW_PUB_N; i++)
-        if (g_pub[i].used && g_pub[i].id == id) { q = &g_pub[i]; break; }
-    if (q == NULL || q->gp == NULL || g_ov_ps == NULL || s->tex == NULL) return 0;
-    a = q->mem + q->wlo > tex ? q->mem + q->wlo : tex;
-    b = q->mem + q->whi < tex + (size_t)th * strip ? q->mem + q->whi : tex + (size_t)th * strip;
-    if (b <= a) return 1;                         /* nichts im Bild */
+    for (i = 0; i < HW_PUB_N; i++) {
+        if (!g_pub[i].used) continue;
+        if (id != 0ull && g_pub[i].id == id) q = &g_pub[i];
+        if (id2 != 0ull && g_pub[i].id == id2) q2 = &g_pub[i];
+    }
+    if ((id != 0ull && (q == NULL || !ov_kind_a(q))) ||
+        (id2 != 0ull && (q2 == NULL || !ov_kind_b(q2))) || (q == NULL && q2 == NULL) ||
+        g_ov_ps == NULL || g_ov_cb == NULL || s->tex == NULL)
+        return 0;
+    tend = tex + (size_t)th * strip;
+    /* Zeilenbereich: Vereinigung der Fenster im Bild */
+    if (q != NULL) {
+        const unsigned char *x0 = q->mem + q->wlo > tex ? q->mem + q->wlo : tex;
+        const unsigned char *x1 = q->mem + q->whi < tend ? q->mem + q->whi : tend;
+        if (x1 > x0) { a = x0; b = x1; }
+    }
+    if (q2 != NULL) {
+        const unsigned char *x0 = q2->mem + q2->wlo > tex ? q2->mem + q2->wlo : tex;
+        const unsigned char *x1 = q2->mem + q2->whi < tend ? q2->mem + q2->whi : tend;
+        if (x1 > x0) {
+            if (a == NULL || x0 < a) a = x0;
+            if (b == NULL || x1 > b) b = x1;
+        }
+    }
+    if (a == NULL || b <= a) return 1;            /* nichts im Bild */
     r0 = (uint32_t)((size_t)(a - tex) / strip);
     r1 = (uint32_t)(((size_t)(b - tex) + strip - 1u) / strip);
     if (r1 > th) r1 = th;
@@ -5440,8 +5580,8 @@ static int tex_overlay(HwTexSlot *s, const HwDrawState *st, const HwTexture *t,
         g_ov_tmp_w = w;
         g_ov_tmp_h = h;
     }
-    /* Gastbytes der Zeilen (im Ergebnisbereich alt, dort liest der Shader
-       aus der Kopie); Laenge auf ganze Woerter: Rest bleibt unbenutzt. */
+    /* Gastbytes der Zeilen (in den Ergebnisbereichen alt, dort liest der
+       Shader aus den Kopien); Laenge auf ganze Woerter: Rest bleibt unbenutzt. */
     box.left = 0; box.right = nbytes & ~3u; box.top = 0; box.bottom = 1; box.front = 0; box.back = 1;
     if (box.right != 0u)
         ID3D11DeviceContext_UpdateSubresource(g_ctx, (ID3D11Resource *)g_ov_raw, 0, &box,
@@ -5453,21 +5593,52 @@ static int tex_overlay(HwTexSlot *s, const HwDrawState *st, const HwTexture *t,
         ID3D11DeviceContext_UpdateSubresource(g_ctx, (ID3D11Resource *)g_ov_raw, 0, &box,
                                               tail, 0, 0);
     }
+    memset(u, 0, sizeof(u));
+    memset(v, 0, sizeof(v));
     u[0] = t->width;
     u[1] = t->format;
     u[2] = bpp;
-    u[3] = (uint32_t)(int32_t)((tex + (size_t)r0 * strip) - q->mem);
-    u[4] = q->whi;                       /* Fenster [wlo, whi) ab mem */
-    u[5] = (uint32_t)q->w;
-    u[6] = (uint32_t)q->h;
-    u[7] = q->wlo;
+    if (q != NULL) {
+        u[3] = (uint32_t)(int32_t)((tex + (size_t)r0 * strip) - q->mem);
+        u[4] = q->whi;                   /* Fenster [wlo, whi) ab mem */
+        u[5] = (uint32_t)q->w;
+        u[6] = (uint32_t)q->h;
+        u[7] = q->wlo;
+    }
+    if (q2 != NULL) {
+        v[0] = (uint32_t)(int32_t)((tex + (size_t)r0 * strip) - q2->mem);
+        v[1] = q2->whi;
+        v[2] = q2->wlo;
+        v[3] = (uint32_t)q2->kind;
+        v[4] = (uint32_t)q2->w;
+        v[5] = (uint32_t)q2->h;
+        v[6] = q2->dt_soff;
+        {
+            uint32_t fl = q2->dt_flags, sc = (fl >> 24) & 3u;
+            v[8] = (fl >> 12) & 7u;              /* Ausgangsformat */
+            v[9] = fl & 1u;                      /* Flip */
+            v[10] = sc;
+            v[12] = (q2->dt_out & 0xFFFFu) >> (sc != 0u ? 1u : 0u);
+            v[13] = ((q2->dt_out >> 16) & 0xFFFFu) >> (sc == 2u ? 1u : 0u);
+            v[14] = q2->dt_in & 0xFFFFu;
+        }
+    }
+    if (FAILED(ID3D11DeviceContext_Map(g_ctx, (ID3D11Resource *)g_ov_cb, 0,
+                                       D3D11_MAP_WRITE_DISCARD, 0, &map)))
+        return 0;
+    memcpy(map.pData, v, sizeof(v));
+    ID3D11DeviceContext_Unmap(g_ctx, (ID3D11Resource *)g_ov_cb, 0);
     ID3D11DeviceContext_OMSetRenderTargets(g_ctx, 1, &g_ov_tmp_rtv, NULL);
-    ID3D11DeviceContext_PSSetShaderResources(g_ctx, 0, 1, &q->gp->srv);
+    ID3D11DeviceContext_PSSetShaderResources(g_ctx, 0, 1, q != NULL ? &q->gp->srv : &g_tex_dummy);
     ID3D11DeviceContext_PSSetShaderResources(g_ctx, 3, 1, &g_ov_raw_srv);
+    ID3D11DeviceContext_PSSetShaderResources(g_ctx, 4, 1, q2 != NULL ? &q2->gp->srv : &g_tex_dummy);
+    ID3D11DeviceContext_PSSetConstantBuffers(g_ctx, 1, 1, &g_ov_cb);
     util_pass((int)t->width, (int)(rows * 8u), g_ov_ps, u);
     {
-        ID3D11ShaderResourceView *null1 = NULL;
-        ID3D11DeviceContext_PSSetShaderResources(g_ctx, 3, 1, &null1);
+        ID3D11ShaderResourceView *null2[2] = { NULL, NULL };
+        ID3D11Buffer *nullb = NULL;
+        ID3D11DeviceContext_PSSetShaderResources(g_ctx, 3, 2, null2);
+        ID3D11DeviceContext_PSSetConstantBuffers(g_ctx, 1, 1, &nullb);
     }
     util_unbind();
     box.left = 0; box.right = t->width; box.top = 0; box.bottom = rows * 8u;
