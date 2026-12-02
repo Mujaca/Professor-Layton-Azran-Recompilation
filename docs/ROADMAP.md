@@ -48,7 +48,7 @@ Azahar-Referenz (`reports/azahar_trace.txt`) und meldet:
 
 Ab M4 sind Bildvergleiche zulässig, vorher nicht.
 
-## Stand und nächste Arbeitspakete (Stand 2026-12-02, master 0364322)
+## Stand und nächste Arbeitspakete (Stand 2026-12-02, master e21e42e)
 
 | # | Stand | Beleg |
 |---|---|---|
@@ -275,7 +275,7 @@ Ab M4 sind Bildvergleiche zulässig, vorher nicht.
     Abnahmeziel nicht erreichbar, Stand nur auf Branch `gpu-rest-hires`
     (nicht gemergt).
 14. **Schnellere CPU-Laufzeit** (vom Nutzer beauftragt 2026-12-02; Teil aus
-    11 "-O2 bzw. schnellerer Shader-Interpreter"): Stand 2026-12-02 (in master). Profil: Gastcode + CPU-Helfer nur 7-11 % der aktiven
+    11 "-O2 bzw. schnellerer Shader-Interpreter"): Stand 2026-12-02 (in master, Merge e21e42e). Profil: Gastcode + CPU-Helfer nur 7-11 % der aktiven
     CPU-Zeit (Gast-Threads in Echtzeit ~3 % eines Kerns), kritisch ist der
     GX-Worker (Vertex-Shading, Clipping, `hw_d3d11.c`). -O1 -> -O2 ist
     wirkungslos (`zig cc` uebersetzt beide als clang -O2, port.exe
