@@ -648,8 +648,40 @@ int hwp_present(void *hwnd, int cw, int ch, int dst_x, int dst_y, int dst_w, int
     }
     dc_execute();
     t = pd_on() ? pd_now_us() : 0;
-    ok = SUCCEEDED(IDXGISwapChain1_Present(c->sc, 0, 0));
-    if (pd_on()) t_pres = pd_now_us() - t;
+    {
+        /* Arbeitspaket 12: Present blockiert, solange die GPU mit der
+           Warteschlange im Rueckstand ist (gemessen bis ~140-210 ms am
+           Stueck). Unter hw_lock stand dann auch der GX-Worker. Deshalb
+           ohne Warten versuchen und die Sperre zwischen den Versuchen
+           freigeben; die Bildinhalte sind schon in den Puffer kopiert
+           (dc_execute), andere Befehle dazwischen aendern ihn nicht. Wird
+           die Kette dabei abgebaut (hwp_detach), entfaellt das Bild. Nach
+           ~0,5 s wartet Present wie bisher. */
+        IDXGISwapChain1 *sc = c->sc;
+        HRESULT hr;
+        int tries = 0;
+        unsigned long long t_free = 0;
+        IDXGISwapChain1_AddRef(sc);
+        for (;;) {
+            unsigned long long t0;
+            hr = IDXGISwapChain1_Present(sc, 0, DXGI_PRESENT_DO_NOT_WAIT);
+            if (hr != DXGI_ERROR_WAS_STILL_DRAWING || ++tries > 500) break;
+            t0 = pd_on() ? pd_now_us() : 0;
+            hw_unlock();
+            Sleep(tries < 20 ? 0 : 1);
+            hw_lock();
+            if (t0) t_free += pd_now_us() - t0;
+            if (c->sc != sc) break;             /* Kette abgebaut */
+        }
+        if (hr == DXGI_ERROR_WAS_STILL_DRAWING && c->sc == sc)
+            hr = IDXGISwapChain1_Present(sc, 0, 0);
+        ok = SUCCEEDED(hr) && c->sc == sc;
+        IDXGISwapChain1_Release(sc);
+        if (pd_on()) {
+            t_pres = pd_now_us() - t - t_free;
+            t_lock += t_free;                   /* nur gehaltene Zeit melden */
+        }
+    }
 out:
     if (pd_on() && t_lock) pd_report(pd_now_us() - t_lock, t_pres);
     hw_unlock();

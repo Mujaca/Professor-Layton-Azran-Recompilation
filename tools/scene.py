@@ -183,6 +183,19 @@ SCENES["raetsel1"] = dict(
     desc="Continue Slot 2: Spielstand direkt nach Raetsel 001 (erster Speicherpunkt) "
          "-> Kapitel 1, Froenborg")
 
+# Bostonius-Verfolgungsjagd, Schiesspassage
+# "Shoot the odd one out!" (Performance-Messung --scale 3). Karte ab ~g3600;
+# Reise nur zu Nachbarknoten: Froenborg South Gate (200,173), dann
+# Bostonius (252,173); Film ~g4450-5600, Flugdialog laeuft allein,
+# Tutorial weitertippen ab g7800, Schiesspassage ab ~g9200.
+SCENES["bostonius"] = dict(
+    fixture="bostonius", target=11500,
+    presses=[touch(MENU, CONTINUE, 20), touch(MENU + 300, SLOT[1], 10),
+             touch(3300, (160, 120), 8), touch(3450, (160, 120), 8),
+             touch(4000, (200, 173), 10), touch(4400, (252, 173), 10)] +
+    [touch(g, (160, 120), 8) for g in range(7800, 9001, 150)],
+    desc="Continue (Fixture bostonius): Karte -> Bostonius -> Schiesspassage")
+
 
 # --------------------------------------------------------------------------
 # Sampling-Profiler (Windows x64): haelt alle Threads ~1000x/s kurz an, liest

@@ -631,8 +631,11 @@ Draw jeden Index nur einmal und verteilt grosse Draws auf den Raster-Pool); nich
 Zustaende (W-Buffer, prozedurale Textur, Cube-/Shadow-/Projection-Texturen)
 fallen je Draw auf den Software-Pfad zurueck. `HLE_GTIME=1` meldet alle 5 s
 zusaetzlich `[hwtime]` (Listen, Draws, D3D-Batches, Flush-/Wartezeit,
-Ueberlappungs-Umbrueche, `ziel_laden` = Laden eines Ziels aus dem Gast
-(Anzahl/ms), `behalten` = Zielwechsel ohne Laden aus dem Zielcache) sowie `[present]` (Zeit der Bildausgabe unter `hw_lock`: `sperre_ms`, davon `present_ms`, laengster Einzelaufruf `max_ms`; haelt die Ausgabe die Sperre lange, wartet der GX-Worker, sichtbar als `sperre_ms` in `[hwtime]`).
+`ovl` = Dreiecke in Schicht > 1 / gepruefte Dreiecke (Schichten bei
+Shader-Blending, Arbeitspaket 12), `ziel_laden` = Laden eines Ziels aus dem Gast
+(Anzahl/ms), `behalten` = Zielwechsel ohne Laden aus dem Zielcache,
+`geloescht` = Teile (Farbe/Tiefe), die beim Laden per Clear statt Upload
+entstanden) sowie `[present]` (Zeit der Bildausgabe unter `hw_lock`: `sperre_ms`, davon `present_ms`, laengster Einzelaufruf `max_ms`; haelt die Ausgabe die Sperre lange, wartet der GX-Worker, sichtbar als `sperre_ms` in `[hwtime]`; seit Arbeitspaket 12 gibt Present die Sperre frei, solange es warten muesste, gemeldet wird nur die gehaltene Zeit).
 
 ## Referenz
 

@@ -738,6 +738,87 @@ static uint32_t scene_o(ArmCpu *c) {
    Alpha Max SrcA/DstA; das Ergebnis haengt je Pixel von Anzahl und
    Reihenfolge der Dreiecke ab. Je Dreieck eine Farbe (keine Interpolation),
    Kanten nur an den kleinen Dreiecken. */
+/* Szene Y: Schichten (Arbeitspaket 12). 48 kleine Rechtecke (je zwei
+   Dreiecke) mit Alpha-Blending SrcA/1-SrcA auf RGB und Alpha, zufaellig
+   verteilt und vielfach ueberlappend: der HW-Pfad zeichnet sie in Schichten
+   (je Pixel in Originalreihenfolge). Kanten liegen auf Pixelgrenzen (keine
+   Gleichstaende der Abtastung), daher Toleranz 0. */
+#define SCENE_Y_QUADS 48
+static uint32_t scene_y(ArmCpu *c) {
+    static Vtx v[SCENE_Y_QUADS * 6];
+    static const int corner[6] = {0, 1, 2, 0, 2, 3};
+    uint32_t *q, r = 12345u;
+    int t, k, n = 0;
+    for (t = 0; t < SCENE_Y_QUADS; t++) {
+        int x0, y0, w, h;
+        float px[4], py[4], cr, cg, cb, ca;
+        r = r * 1103515245u + 12345u; x0 = (int)((r >> 16) % 26u);
+        r = r * 1103515245u + 12345u; y0 = (int)((r >> 16) % 26u);
+        r = r * 1103515245u + 12345u; w = 2 + (int)((r >> 16) % 9u);
+        r = r * 1103515245u + 12345u; h = 2 + (int)((r >> 16) % 9u);
+        if (x0 + w > 32) w = 32 - x0;
+        if (y0 + h > 32) h = 32 - y0;
+        cr = (float)((t * 37) % 256) / 255.0f;
+        cg = (float)((t * 91 + 40) % 256) / 255.0f;
+        cb = (float)((t * 53 + 100) % 256) / 255.0f;
+        ca = (float)((t * 29 + 60) % 200 + 30) / 255.0f;
+        px[0] = (float)x0 / 16.0f - 1.0f;       py[0] = (float)y0 / 16.0f - 1.0f;
+        px[1] = (float)(x0 + w) / 16.0f - 1.0f; py[1] = py[0];
+        px[2] = px[1];                          py[2] = (float)(y0 + h) / 16.0f - 1.0f;
+        px[3] = px[0];                          py[3] = py[2];
+        for (k = 0; k < 6; k++, n++) {
+            v[n].pos[0] = px[corner[k]]; v[n].pos[1] = py[corner[k]]; v[n].pos[2] = 0.0f;
+            v[n].col[0] = cr; v[n].col[1] = cg; v[n].col[2] = cb; v[n].col[3] = ca;
+        }
+    }
+    fill_fb_rgba8(c, FB, 32, 32);
+    put_vertices(c, v, n);
+    q = (uint32_t *)(c->mem + LIST);
+    q = emit_attrs(q, n);
+    q = emit_vs_real(q);
+    q = emit_viewport(q, 32, 32);
+    q = emit_tev0(q, 0u, 0u);                /* PrimaryColor */
+    q = emit_target(q, FB, 32, 32, 0u, 0u, 0, 0u);
+    q = emit_blend(q, 1u, 0u, 0u, 6u, 7u, 6u, 7u, 0u);
+    q = emit(q, 0x22E, 0u);
+    return (uint32_t)((unsigned char *)q - (c->mem + LIST));
+}
+
+/* Szene Z: Ziel gleichfoermig gefuellt (wie nach MemoryFill), Laden per
+   Clear (Arbeitspaket 12): Farbe 0x5A3C2D1E, D24S8 mit z=0x7FFFFF und
+   Stencil 0x0F. Zwei Dreiecke (fern/nah wie Szene C) mit Tiefentest Less
+   und Stencil Equal 0x0F: nur das nahe besteht den Tiefentest gegen den
+   geladenen Wert, Alpha-Blending gegen die geladene Farbe. */
+static uint32_t scene_z(ArmCpu *c) {
+    static const Vtx v[6] = {
+        {{-0.8f, -0.8f, -0.8f}, {0, 0, 1, 0.5f}},
+        {{ 0.8f, -0.8f, -0.8f}, {0, 0, 1, 0.5f}},
+        {{ 0.0f,  0.8f, -0.8f}, {0, 0, 1, 0.5f}},
+        {{-0.8f, -0.8f, -0.2f}, {1, 0, 0, 0.5f}},
+        {{ 0.8f, -0.8f, -0.2f}, {1, 0, 0, 0.5f}},
+        {{ 0.0f,  0.8f, -0.2f}, {1, 0, 0, 0.5f}},
+    };
+    uint32_t *q;
+    int i;
+    for (i = 0; i < 16 * 16; i++) {
+        unsigned char *p = c->mem + ((FB + (uint32_t)i * 4u) & 0x1FFFFFFFu);
+        unsigned char *d = c->mem + ((DEPTH + (uint32_t)i * 4u) & 0x1FFFFFFFu);
+        p[0] = 0x1E; p[1] = 0x2D; p[2] = 0x3C; p[3] = 0x5A;
+        d[0] = 0xFF; d[1] = 0xFF; d[2] = 0x7F; d[3] = 0x0F;
+    }
+    put_vertices(c, v, 6);
+    q = (uint32_t *)(c->mem + LIST);
+    q = emit_attrs(q, 6);
+    q = emit_vs_real(q);
+    q = emit_viewport(q, 16, 16);
+    q = emit_tev0(q, 0u, 0u);
+    q = emit_target(q, FB, 16, 16, 0u, 3u, 1, 4u);
+    q = emit_blend(q, 1u, 0u, 0u, 6u, 7u, 6u, 7u, 0u);
+    q = emit(q, 0x105, 1u | (2u << 4) | (0xFFu << 8) | (0x0Fu << 16) | (0xFFu << 24));
+    q = emit(q, 0x22E, 0u);
+    return (uint32_t)((unsigned char *)q - (c->mem + LIST));
+}
+
 #define SCENE_S_TRIS 56
 static uint32_t scene_s(ArmCpu *c) {
     static Vtx v[SCENE_S_TRIS * 3];
@@ -2136,6 +2217,14 @@ int main(int argc, char **argv) {
     scene_case(&c, "Szene P: Texturwechsel in einer Liste", scene_p, 0u, 0, 16, 16, 32);
     scene_case(&c, "Szene Q: Tiefe aus dem Gast geladen", scene_q, 0u, 0, 16, 16, 16);
     scene_case(&c, "Szene R: Tiefenziel ohne Schreiben", scene_r, 0u, 2, 16, 16, 16);
+    {
+        /* Laden per Clear: unberuehrte Pixel muessen exakt der Fuellwert sein. */
+        int keep_tol = g_tol;
+        g_tol = 0;
+        scene_case(&c, "Szene Z: gefuelltes Ziel (Clear), D24S8 Less + Stencil",
+                   scene_z, 0u, 3, 16, 16, 16);
+        g_tol = keep_tol;
+    }
 
     /* M9-Bildvergleich (docs/GAME_NOTES.md): exakt, ohne Kantenbudget. */
     g_tol = 0;
@@ -2217,6 +2306,22 @@ int main(int argc, char **argv) {
         snprintf(msg, sizeof(msg), "Szene S: %llu D3D-Draws, %llu vorzeitige Uebergaben an die GPU",
                  b1 - b0, s1 - s0);
         check(b1 - b0 >= 32u && s1 - s0 >= 1u, msg);
+    }
+    /* Schichten: Ergebnis wie Einzel-Draws (Toleranz 0), aber deutlich
+       weniger D3D-Draws als ueberlappende Dreiecke. */
+    {
+        unsigned long long b0, s0, b1, s1;
+        char msg[160];
+        int keep_tol = g_tol;
+        g_tol = 0;
+        hw_submit_stats(&b0, &s0);
+        scene_case(&c, "Szene Y: Schichten, 48 ueberlappende Alpha-Rechtecke",
+                   scene_y, 0u, 0, 32, 32, 0);
+        hw_submit_stats(&b1, &s1);
+        g_tol = keep_tol;
+        snprintf(msg, sizeof(msg), "Szene Y: %llu D3D-Draws fuer %d Dreiecke (Schichten)",
+                 b1 - b0, SCENE_Y_QUADS * 2);
+        check(b1 - b0 >= 2u && b1 - b0 < (unsigned long long)SCENE_Y_QUADS, msg);
     }
     /* D16-Tiefe der Figurenszene: beide Bytes wie p_depth_set. */
     {
