@@ -249,6 +249,22 @@ Ab M4 sind Bildvergleiche zulässig, vorher nicht.
     eine Abdeckung je interner Abtaststelle (docs/GAME_NOTES.md).
     Rest: Ruecklesen `textur` (Figurentextur reicht in einen verzoegerten
     DisplayTransfer), docs/GAME_NOTES.md "Alpha-Ueberlagerungen".
+14. **Schnellere CPU-Laufzeit** (vom Nutzer beauftragt 2026-12-02; Teil aus
+    11 "-O2 bzw. schnellerer Shader-Interpreter"): Stand 2026-12-02, Branch
+    cpu-perf. Profil: Gastcode + CPU-Helfer nur 7-11 % der aktiven
+    CPU-Zeit (Gast-Threads in Echtzeit ~3 % eines Kerns), kritisch ist der
+    GX-Worker (Vertex-Shading, Clipping, `hw_d3d11.c`). -O1 -> -O2 ist
+    wirkungslos (`zig cc` uebersetzt beide als clang -O2, port.exe
+    bytegleich bis auf Zeitstempel); build.py nennt jetzt -O2. Umgesetzt:
+    VS-Interpreter fuer die Draw-Jobs vorab dekodiert und vierfach (SSE),
+    bitgleich ausser NaN-Nutzlast bei zwei NaN-Operanden (war schon im
+    Referenz-Interpreter compilerabhaengig); echte
+    Programme x1,4-1,5. Echtzeit Skala 3 (je 3 Laeufe, Spiel begrenzt auf
+    30): froenborg GX 25,0 -> 23,2 ms je Gast-Frame, CPU-Zeit 132 -> 115 %
+    eines Kerns; bostonius GX 17,0 -> 16,8 ms, 83 -> 77 %. Native Bilder
+    bitgleich (froenborg, raetsel1, bostonius Skala 1/3, titel,
+    fixture-raetsel1 g7500, Software-Renderer), `--repro` 89/89.
+    Details docs/GAME_NOTES.md "CPU-Laufzeit".
 
 ## Frontier-Verlauf
 
@@ -348,3 +364,4 @@ Ab M4 sind Bildvergleiche zulässig, vorher nicht.
 | 2026-11-26 | m17-hw-default | 10/10 | None | 0 |
 | 2026-11-27 | texture-filter | 10/10 | None | 0 |
 | 2026-11-27 | boss-service | 10/10 | None | 0 |
+| 2026-12-02 | cpu-perf | 10/10 | None | 0 |

@@ -32,6 +32,7 @@
 #include <stdio.h>
 #include <math.h>
 #include <fenv.h>
+#include <emmintrin.h>
 
 /* Host-Threads fuer das parallele Rasterisieren grosser Dreiecke. */
 #define WIN32_LEAN_AND_MEAN
@@ -3704,6 +3705,7 @@ typedef struct {
     int bank;
     int cc[2];
     int32_t addr[3];
+    float discard[4];           /* Ziel >= 0x20 (nur p_vs_execute_dec) */
 } VsUnit;
 
 static float g_vs_ones[4] = {1.0f, 1.0f, 1.0f, 1.0f};
@@ -4143,6 +4145,467 @@ static void p_vs_process(ArmCpu *c, const float attrs[16][4], float outs[16][4])
                  p_regs[0x2B9] & 0xFu, map, p_regs[0x2BD] & 0xFFFFu, outs);
 }
 
+/* ---- Vorab dekodiertes VS-Programm (Arbeitspaket 14) ----
+ * Der Interpreter oben (p_vs_execute) zerlegt jedes Befehlswort je Vertex
+ * neu: Felder, Swizzle-Selektoren, Negation, Schreibmaske. Fuer die
+ * Vertex-Shading-Jobs eines Draws (p_vs_batch) ist das Programm fest; die
+ * Felder werden deshalb einmal je Programmstand dekodiert (p_vs_prepare,
+ * im aufrufenden Thread vor dem Verteilen) und p_vs_execute_dec fuehrt mit
+ * denselben float-Operationen in derselben Reihenfolge aus, vier
+ * Komponenten je SSE-Befehl, gleiche Flusskontrolle -> bitgleich zu
+ * p_vs_execute; einzige Ausnahme ist die NaN-Nutzlast, wenn zwei NaN
+ * aufeinandertreffen (die waehlt schon beim Referenz-Interpreter der
+ * Compiler, docs/GAME_NOTES.md "CPU-Laufzeit"). tests/vs_test.py
+ * vergleicht beide. GS, Immediate-Modus und der serielle
+ * Pfad bleiben beim Referenz-Interpreter. Gueltigkeit: Kopie von Programm
+ * (code_words Woerter) und Swizzle-Tabelle (nur die adressierbaren 128
+ * Eintraege, desc <= 0x7F) per memcmp je Draw. */
+typedef struct {
+    uint32_t instr;
+    uint8_t op;
+    uint8_t mask;          /* Bit i: Komponente i schreiben ((sw >> (3 - i)) & 1) */
+    uint8_t neg;           /* Bit k: Quelle k negieren */
+    uint8_t dreg;
+    uint8_t r[3];          /* Quellregister */
+    uint8_t ari[3];        /* Adressregister je Quelle (0 = keins) */
+    uint8_t sel[3][4];     /* Swizzle-Selektoren je Quelle */
+    uint8_t ident;         /* Bit k: Quelle k ohne Umordnung (xyzw) */
+    uint8_t skind[3];      /* Quelle: 0 in, 1 tmp, 2 Uniform, 3 Null, 4 relativ */
+    uint8_t sidx[3];       /* Index innerhalb der Art */
+    uint8_t dkind, didx;   /* Ziel: 0 out, 1 tmp, 2 Abwurf */
+    uint32_t negbits[3];   /* 0x80000000, wenn Quelle k negiert wird */
+} VsDec;
+
+#define VS_DEC_SWZ 128u
+
+typedef struct {
+    int valid;
+    unsigned words;
+    uint32_t code[VS_PROG_WORDS];
+    uint32_t swz[VS_DEC_SWZ];
+    VsDec d[VS_PROG_WORDS];
+} VsProg;
+
+static VsProg g_vs_prog;
+
+static void p_vs_decode(VsProg *p, unsigned pc)
+{
+    uint32_t instr = p->code[pc];
+    uint32_t op = instr >> 26;
+    VsDec *d = &p->d[pc];
+    uint32_t sw = 0;
+    int i;
+
+    memset(d, 0, sizeof(*d));
+    d->instr = instr;
+    d->op = (uint8_t)op;
+    if (op <= 0x1Fu || (op & ~1u) == 0x2Eu) {
+        int inv = (op >= 0x18u && op <= 0x1Bu);
+        uint32_t ari = (instr >> 19) & 3u;
+        sw = p->swz[(instr & 0x7Fu) & (VS_DEC_SWZ - 1u)];
+        d->r[0] = (uint8_t)(inv ? ((instr >> 14) & 0x1Fu) : ((instr >> 12) & 0x7Fu));
+        d->r[1] = (uint8_t)(inv ? ((instr >> 7) & 0x7Fu) : ((instr >> 7) & 0x1Fu));
+        d->ari[0] = (uint8_t)(inv ? 0u : ari);
+        d->ari[1] = (uint8_t)(inv ? ari : 0u);
+        d->dreg = (uint8_t)((instr >> 21) & 0x1Fu);
+        for (i = 0; i < 4; i++) {
+            d->sel[0][i] = (uint8_t)p_vs_s1sel(sw, i);
+            d->sel[1][i] = (uint8_t)p_vs_s2sel(sw, i);
+        }
+        d->neg = (uint8_t)(((sw >> 4) & 1u) | (((sw >> 13) & 1u) << 1));
+    } else if (op >= 0x30u) {
+        int inv = ((op & ~7u) == 0x30u);
+        uint32_t ari = (instr >> 22) & 3u;
+        sw = p->swz[(instr & 0x1Fu) & (VS_DEC_SWZ - 1u)];
+        d->r[0] = (uint8_t)((instr >> 17) & 0x1Fu);
+        if (inv) {
+            d->r[2] = (uint8_t)((instr >> 5) & 0x7Fu);
+            d->r[1] = (uint8_t)((instr >> 12) & 0x1Fu);
+        } else {
+            d->r[2] = (uint8_t)((instr >> 5) & 0x1Fu);
+            d->r[1] = (uint8_t)((instr >> 10) & 0x7Fu);
+        }
+        d->ari[0] = 0;
+        d->ari[1] = (uint8_t)(inv ? 0u : ari);
+        d->ari[2] = (uint8_t)(inv ? ari : 0u);
+        d->dreg = (uint8_t)((instr >> 24) & 0x1Fu);
+        for (i = 0; i < 4; i++) {
+            d->sel[0][i] = (uint8_t)p_vs_s1sel(sw, i);
+            d->sel[1][i] = (uint8_t)p_vs_s2sel(sw, i);
+            d->sel[2][i] = (uint8_t)p_vs_s3sel(sw, i);
+        }
+        d->neg = (uint8_t)(((sw >> 4) & 1u) | (((sw >> 13) & 1u) << 1) |
+                           (((sw >> 22) & 1u) << 2));
+    }
+    for (i = 0; i < 4; i++)
+        if ((sw >> (3 - i)) & 1u) d->mask |= (uint8_t)(1u << i);
+    for (i = 0; i < 3; i++) {
+        uint32_t reg = d->r[i];
+        if (d->sel[i][0] == 0 && d->sel[i][1] == 1 && d->sel[i][2] == 2 && d->sel[i][3] == 3)
+            d->ident |= (uint8_t)(1u << i);
+        /* Aufloesung wie p_vs_src: relativ nur fuer Uniform-Register */
+        if (d->ari[i] && reg >= 0x20u && reg < 0x20u + 96u) { d->skind[i] = 4; d->sidx[i] = 0; }
+        else if (reg < 0x10u) { d->skind[i] = 0; d->sidx[i] = (uint8_t)reg; }
+        else if (reg < 0x20u) { d->skind[i] = 1; d->sidx[i] = (uint8_t)(reg - 0x10u); }
+        else if (reg < 0x20u + 96u) { d->skind[i] = 2; d->sidx[i] = (uint8_t)(reg - 0x20u); }
+        else { d->skind[i] = 3; d->sidx[i] = 0; }
+        d->negbits[i] = ((d->neg >> i) & 1u) ? 0x80000000u : 0u;
+    }
+    if (d->dreg < 0x10u) { d->dkind = 0; d->didx = d->dreg; }
+    else if (d->dreg < 0x20u) { d->dkind = 1; d->didx = (uint8_t)(d->dreg - 0x10u); }
+    else { d->dkind = 2; d->didx = 0; }
+}
+
+static const VsProg *p_vs_prepare(const PicaShader *st, VsProg *p)
+{
+    unsigned n = st->code_words, pc;
+    if (n > VS_PROG_WORDS) n = VS_PROG_WORDS;
+    if (p->valid && p->words == n &&
+        memcmp(p->code, st->code, (size_t)n * sizeof(uint32_t)) == 0 &&
+        memcmp(p->swz, st->swz, sizeof(p->swz)) == 0)
+        return p;
+    p->words = n;
+    memcpy(p->code, st->code, (size_t)n * sizeof(uint32_t));
+    memcpy(p->swz, st->swz, sizeof(p->swz));
+    for (pc = 0; pc < n; pc++) p_vs_decode(p, pc);
+    p->valid = 1;
+    return p;
+}
+
+/* 4-Komponenten-Hilfen fuer p_vs_execute_dec. Jede Operation ist dieselbe
+ * IEEE-float-Operation wie im skalaren Referenzpfad (mulps/addps runden je
+ * Komponente wie mulss/addss; maxps/minps liefern genau a > b ? a : b bzw.
+ * a < b ? a : b, auch bei NaN und +-0), nur vier Komponenten auf einmal. */
+static inline __m128 vs_ld(const float *r, const uint8_t *sel, unsigned ident)
+{
+    if (ident) return _mm_loadu_ps(r);
+    return _mm_setr_ps(r[sel[0]], r[sel[1]], r[sel[2]], r[sel[3]]);
+}
+/* p_vs_mul je Komponente: NaN aus zwei Nicht-NaN (0 * inf) wird +0. */
+static inline __m128 vs_mul4(__m128 a, __m128 b)
+{
+    __m128 r = _mm_mul_ps(a, b);
+    __m128 bad = _mm_and_ps(_mm_cmpunord_ps(r, r), _mm_cmpord_ps(a, b));
+    return _mm_andnot_ps(bad, r);
+}
+/* Nur die Komponenten der Schreibmaske (Bit i = Komponente i) schreiben. */
+static inline void vs_st(float *dst, __m128 v, unsigned mask)
+{
+    if (mask == 0xFu) {
+        _mm_storeu_ps(dst, v);
+    } else if (mask != 0u) {
+        float t[4];
+        int i;
+        _mm_storeu_ps(t, v);
+        for (i = 0; i < 4; i++)
+            if (mask & (1u << i)) dst[i] = t[i];
+    }
+}
+/* Quelle wie p_vs_src, ausser relativ adressiert ohne Verzweigung */
+static inline const float *vs_srcp(const VsUnit *u, const PicaShader *st,
+                                   const VsDec *d, int k)
+{
+    const float *base[4];
+    if (d->skind[k] == 4) return p_vs_src(u, st, d->r[k], d->ari[k]);
+    base[0] = u->in[0];
+    base[1] = u->tmp[0];
+    base[2] = st->f[0];
+    base[3] = g_vs_zeros;
+    return base[d->skind[k]] + 4u * d->sidx[k];
+}
+static inline float *vs_dstp(VsUnit *u, const VsDec *d)
+{
+    float *base[3];
+    base[0] = u->out[0][0];
+    base[1] = u->tmp[0];
+    base[2] = u->discard;
+    return base[d->dkind] + 4u * d->didx;
+}
+static inline __m128 vs_neg(__m128 v, uint32_t bits)
+{
+    return _mm_xor_ps(v, _mm_castsi128_ps(_mm_set1_epi32((int)bits)));
+}
+
+/* Wie p_vs_execute (Einheit 0, ohne EMIT/SETEMIT-Wirkung), aber mit den
+ * vorab dekodierten Feldern. Aenderungen immer in beiden Funktionen. */
+static void p_vs_execute_dec(const PicaShader *st, const VsProg *p, VsUnit *u,
+                             uint32_t entry)
+{
+    VsIf ifs[8];
+    VsCall calls[4];
+    VsLoop loops[4];
+    int ifn = 0, ifh = 0, cn = 0, ch = 0, ln = 0, lh = 0;
+    uint32_t pc = entry;
+    unsigned steps = 0;
+    int stop = 0;
+
+    while (!stop && steps++ < VS_MAX_STEPS) {
+        uint32_t oldpc = pc;
+        const VsDec *d;
+        uint32_t instr, op;
+        int is_break = 0;
+
+        if (pc >= p->words) break;
+        d = &p->d[pc];
+        instr = d->instr;
+        op = d->op;
+
+        if (op <= 0x1Fu || (op & ~1u) == 0x2Eu) {
+            const float *r1 = vs_srcp(u, st, d, 0);
+            const float *r2 = vs_srcp(u, st, d, 1);
+            unsigned mask = d->mask;
+            __m128 v1 = vs_neg(vs_ld(r1, d->sel[0], d->ident & 1u), d->negbits[0]);
+            __m128 v2 = vs_neg(vs_ld(r2, d->sel[1], d->ident & 2u), d->negbits[1]);
+            float *dst = vs_dstp(u, d);
+            int i;
+
+            if ((op & ~1u) == 0x2Eu) {
+                float s1[4], s2[4];
+                int cx = (int)((instr >> 24) & 7u);
+                int cy = (int)((instr >> 21) & 7u);
+                _mm_storeu_ps(s1, v1);
+                _mm_storeu_ps(s2, v2);
+                for (i = 0; i < 2; i++) {
+                    int cop = (i == 0) ? cx : cy;
+                    int res = 0;
+                    switch (cop) {
+                    case 0: res = s1[i] == s2[i]; break;
+                    case 1: res = s1[i] != s2[i]; break;
+                    case 2: res = s1[i] < s2[i]; break;
+                    case 3: res = s1[i] <= s2[i]; break;
+                    case 4: res = s1[i] > s2[i]; break;
+                    case 5: res = s1[i] >= s2[i]; break;
+                    default: res = 0; break;
+                    }
+                    u->cc[i] = res;
+                }
+            }
+
+            switch (op) {
+            case 0x00u:                /* ADD */
+                vs_st(dst, _mm_add_ps(v1, v2), mask);
+                break;
+            case 0x08u:                /* MUL */
+                vs_st(dst, vs_mul4(v1, v2), mask);
+                break;
+            case 0x0Bu: {              /* FLR */
+                float s1[4], r[4];
+                _mm_storeu_ps(s1, v1);
+                for (i = 0; i < 4; i++) r[i] = floorf(s1[i]);
+                vs_st(dst, _mm_loadu_ps(r), mask);
+                break;
+            }
+            case 0x0Cu:                /* MAX: s1 > s2 ? s1 : s2 (maxps) */
+                vs_st(dst, _mm_max_ps(v1, v2), mask);
+                break;
+            case 0x0Du:                /* MIN: s1 < s2 ? s1 : s2 (minps) */
+                vs_st(dst, _mm_min_ps(v1, v2), mask);
+                break;
+            case 0x01u:
+            case 0x02u:
+            case 0x03u:
+            case 0x18u: {              /* DP3 / DP4 / DPH / DPHI */
+                /* Produkte je Komponente wie p_vs_mul, Summe skalar in
+                   derselben Reihenfolge (0 + x + y + z [+ w]). */
+                float m[4];
+                float dot = 0.0f;
+                if (op == 0x03u || op == 0x18u)          /* DPH: src1.w = 1 */
+                    v1 = _mm_shuffle_ps(v1, _mm_unpackhi_ps(v1, _mm_set1_ps(1.0f)),
+                                        _MM_SHUFFLE(1, 0, 1, 0));
+                _mm_storeu_ps(m, vs_mul4(v1, v2));
+                dot += m[0];
+                dot += m[1];
+                dot += m[2];
+                if (op != 0x01u) dot += m[3];
+                vs_st(dst, _mm_set1_ps(dot), mask);
+                break;
+            }
+            case 0x05u:
+                if (mask) vs_st(dst, _mm_set1_ps(exp2f(_mm_cvtss_f32(v1))), mask);
+                break;
+            case 0x06u:
+                if (mask) vs_st(dst, _mm_set1_ps(log2f(_mm_cvtss_f32(v1))), mask);
+                break;
+            case 0x0Eu:
+                vs_st(dst, _mm_set1_ps(1.0f / _mm_cvtss_f32(v1)), mask);
+                break;
+            case 0x0Fu:
+                vs_st(dst, _mm_set1_ps(1.0f / sqrtf(_mm_cvtss_f32(v1))), mask);
+                break;
+            case 0x12u: {              /* MOVA */
+                float s1[4];
+                _mm_storeu_ps(s1, v1);
+                for (i = 0; i < 2; i++)
+                    if (mask & (1u << i)) u->addr[i] = (int32_t)s1[i];
+                break;
+            }
+            case 0x13u:                /* MOV */
+                vs_st(dst, v1, mask);
+                break;
+            case 0x09u:
+            case 0x1Au:                /* SGE / SGEI */
+                vs_st(dst, _mm_and_ps(_mm_cmpge_ps(v1, v2), _mm_set1_ps(1.0f)), mask);
+                break;
+            case 0x0Au:
+            case 0x1Bu:                /* SLT / SLTI */
+                vs_st(dst, _mm_and_ps(_mm_cmplt_ps(v1, v2), _mm_set1_ps(1.0f)), mask);
+                break;
+            default:
+                break;      /* DST/LIT/unbekannt: Azahar schreibt nicht */
+            }
+        } else if (op >= 0x30u) {
+            const float *r1 = vs_srcp(u, st, d, 0);
+            const float *r2 = vs_srcp(u, st, d, 1);
+            const float *r3 = vs_srcp(u, st, d, 2);
+            __m128 a = vs_neg(vs_ld(r1, d->sel[0], d->ident & 1u), d->negbits[0]);
+            __m128 b = vs_neg(vs_ld(r2, d->sel[1], d->ident & 2u), d->negbits[1]);
+            __m128 c3 = vs_neg(vs_ld(r3, d->sel[2], d->ident & 4u), d->negbits[2]);
+            __m128 m = vs_mul4(a, b);    /* getrennt runden wie p_vs_mul(a, b) + c */
+            vs_st(vs_dstp(u, d), _mm_add_ps(m, c3), d->mask);
+        } else {
+            uint32_t num = instr & 0xFFu;
+            uint32_t dest = (instr >> 10) & 0xFFFu;
+            uint32_t bid = (instr >> 22) & 0xFu;
+            int cond;
+
+            switch (op) {
+            case 0x22u:                /* END */
+                stop = 1;
+                break;
+            case 0x2Cu:                /* JMPC */
+                if (p_vs_condition(u, instr)) pc = dest - 1;
+                break;
+            case 0x2Du:                /* JMPU */
+                cond = ((st->b[bid] != 0) == ((num & 1u) == 0u));
+                if (cond) pc = dest - 1;
+                break;
+            case 0x24u:                /* CALL */
+            case 0x25u:                /* CALLC */
+            case 0x26u: {              /* CALLU */
+                int take = 1;
+                VsCall v;
+                if (op == 0x26u) take = (st->b[bid] != 0);
+                else if (op == 0x25u) take = p_vs_condition(u, instr);
+                if (take) {
+                    v.end = dest + num;
+                    v.ret = pc + 1;
+                    if (cn < 4) { calls[(ch + cn) & 3] = v; cn++; }
+                    else { calls[ch] = v; ch = (ch + 1) & 3; }
+                    pc = dest - 1;
+                }
+                break;
+            }
+            case 0x27u:                /* IFU */
+            case 0x28u: {              /* IFC */
+                VsIf v;
+                cond = (op == 0x27u) ? (st->b[bid] != 0)
+                                     : p_vs_condition(u, instr);
+                if (cond) {
+                    v.els = dest;
+                    v.end = dest + num;
+                    if (ifn < 8) { ifs[(ifh + ifn) & 7] = v; ifn++; }
+                    else { ifs[ifh] = v; ifh = (ifh + 1) & 7; }
+                } else {
+                    pc = dest - 1;
+                }
+                break;
+            }
+            case 0x29u: {              /* LOOP */
+                uint32_t iid = (instr >> 22) & 3u;
+                VsLoop v;
+                u->addr[2] = (int32_t)st->i[iid][1];
+                v.entry = pc + 1;
+                v.end = dest + 1;
+                v.down = st->i[iid][0];
+                v.inc = st->i[iid][2];
+                v.prev = (unsigned)st->i[iid][1];
+                if (ln < 4) { loops[(lh + ln) & 3] = v; ln++; }
+                else { loops[lh] = v; lh = (lh + 1) & 3; }
+                break;
+            }
+            case 0x23u:                /* BREAKC */
+                if (p_vs_condition(u, instr)) is_break = 1;
+                break;
+            case 0x20u:                /* BREAK */
+                is_break = 1;
+                break;
+            default:                   /* NOP, EMIT/SETEMIT (nur Einheit 3) */
+                break;
+            }
+        }
+
+        pc++;
+        if (cn == 0 && ifn == 0 && ln == 0) continue;
+        {
+            uint32_t next = oldpc + 1;
+            unsigned k;
+            for (k = 0; k < 4; k++) {
+                VsCall *cb;
+                if (cn == 0) break;
+                cb = &calls[(ch + cn - 1) & 3];
+                if (cb->end != next) break;
+                if (k < 3) {
+                    pc = cb->ret;
+                    next = pc;
+                }
+                cn--;
+            }
+            if (ifn > 0) {
+                VsIf *ib = &ifs[(ifh + ifn - 1) & 7];
+                if (ib->els == oldpc + 1) {
+                    pc = ib->end;
+                    ifn--;
+                }
+            }
+            if (ln > 0) {
+                VsLoop *lb = &loops[(lh + ln - 1) & 3];
+                if (lb->end == oldpc + 1 || is_break) {
+                    u->addr[2] += (int32_t)lb->inc;
+                    if (!is_break && lb->down > 0) {
+                        lb->down--;
+                        pc = lb->entry;
+                    } else {
+                        pc = lb->end;
+                        if (ln > 1) u->addr[2] = (int32_t)lb->prev;
+                        ln--;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* Wie p_shader_run fuer Einheit 0 mit vorab dekodiertem Programm. Die
+ * zweite Ausgangsbank bleibt unberuehrt: nur EMIT der Einheit 3 wechselt
+ * die Bank, im VS ist sie immer 0. */
+static void p_shader_run_dec(const PicaShader *st, const VsProg *p, uint32_t entry,
+                             const float attrs[16][4], uint32_t maxa,
+                             uint64_t map, uint32_t outmask, float outs[16][4])
+{
+    VsUnit u;
+    uint32_t a, oi = 0;
+
+    memset(u.in, 0, sizeof(u.in));
+    memset(u.tmp, 0, sizeof(u.tmp));
+    memset(u.out[0], 0, sizeof(u.out[0]));
+    memset(u.discard, 0, sizeof(u.discard));
+    u.bank = 0;
+    u.cc[0] = u.cc[1] = 0;
+    u.addr[0] = u.addr[1] = u.addr[2] = 0;
+    for (a = 0; a <= maxa && a < 16u; a++) {
+        uint32_t reg = (uint32_t)((map >> (a * 4u)) & 0xFu);
+        if (reg < 16u) memcpy(u.in[reg], attrs[a], 4 * sizeof(float));
+    }
+    p_vs_execute_dec(st, p, &u, entry);
+    memset(outs, 0, 16 * 4 * sizeof(float));
+    for (a = 0; a < 16u; a++) {
+        if ((outmask >> a) & 1u) {
+            memcpy(outs[oi], u.out[0][a], 4 * sizeof(float));
+            oi++;
+        }
+    }
+}
+
 static void p_out_vertex(const float outs[16][4], PicaVertex *v)
 {
     uint32_t a, i;
@@ -4451,6 +4914,7 @@ struct PicaVsJob {
     uint32_t entry, maxa, outmask;
     uint64_t map;
     int round;                    /* Rundungsmodus des Aufrufers (fegetround) */
+    const VsProg *prog;           /* vorab dekodiertes Programm (p_vs_prepare) */
 };
 
 #define PICA_VS_PAR_MIN 96u         /* darunter seriell (Weck-/Warteaufwand) */
@@ -4486,8 +4950,8 @@ static void p_vs_batch(const struct PicaVsJob *j, unsigned a, unsigned b)
     for (k = a; k < b; k++) {
         float attrs[16][4];
         p_load_attrs_cfg(j->c, &j->ac, j->verts[k], attrs);
-        p_shader_run(j->c, &g_vs, j->entry, (const float (*)[4])attrs,
-                     j->maxa, j->map, j->outmask, j->outs[k]);
+        p_shader_run_dec(&g_vs, j->prog, j->entry, (const float (*)[4])attrs,
+                         j->maxa, j->map, j->outmask, j->outs[k]);
     }
     if (saved != j->round) fesetround(saved);
 }
@@ -4589,6 +5053,7 @@ static int p_vs_shade_draw(ArmCpu *c, int indexed, uint32_t nv, uint32_t voff)
     job.map = ((uint64_t)p_regs[0x2BC] << 32) | p_regs[0x2BB];
     job.outmask = p_regs[0x2BD] & 0xFFFFu;
     job.round = fegetround();
+    job.prog = p_vs_prepare(&g_vs, &g_vs_prog);
     if (g_vd_diag < 0) { const char *e = getenv("HLE_GTIME"); g_vd_diag = (e && *e && *e != '0'); }
     {
         unsigned long long tv = g_vd_diag > 0 ? p_diag_now_us() : 0ull;
