@@ -1034,6 +1034,114 @@ Reihenfolge je Abtaststelle auf der GPU statt Schichten) oder die
 Abtaststellen-Abdeckung nur fuer Batches, deren interner Durchgang ueberhaupt
 gezeichnet wird und die sich intern ueberlappen koennen.
 
+## CPU-Laufzeit: Profil, Optimierungsstufe, Shader-Interpreter (Arbeitspaket 14, 2026-12-02, Branch cpu-perf)
+
+**Profil (master ceb3c33, Sampling je Thread mit Quelldatei je Funktion,
+deterministisch; aktive Samples ohne Wartefunktionen):**
+
+| Szene | gen_boot (Gastcode) | cpu-Runtime (arm_*) | VS-Interpreter | gpu.c sonst | hw_d3d11.c | Treiber/System |
+|---|---|---|---|---|---|---|
+| froenborg (Dialog, bis g5400) | 3,3 % | 3,9 % | 21,9 % | 7,2 % | 23,5 % | ~31 % |
+| bostonius Skala 3 | 4,5 % | 6,3 % | 23,9 % | 9,8 % | 21,0 % | ~25 % |
+| raetsel1 | 3,7 % | 4,2 % | 12,4 % | 7,3 % | 22,5 % | ~40 % |
+| titel | 3,6 % | 5,5 % | 8,8 % | 7,3 % | 20,0 % | ~45 % |
+
+  Rest: `memcmp`/`memcpy` (compiler_rt, ueberwiegend aus `hw_d3d11.c`),
+  Kernel/HLE, Audio. Gemessen mit `scene.py --profile`-Sampler, je Funktion
+  per dbghelp-Zeileninfo einer Quelldatei zugeordnet (Wegwerfskript
+  `scratch/prof.py`); "Treiber/System" = Funktionen ohne Quelldatei
+  (ntdll, nvwgf, d3d11).
+* Der recompilierte Gastcode samt CPU-Helfern ist nirgends der Engpass
+  (zusammen 7-11 % der aktiven Zeit; Echtzeit: alle Gast-Threads zusammen
+  ~3 % eines Kerns). Recompiler-Codegen-Aenderungen sind damit nicht
+  gerechtfertigt. Einzige Auffaelligkeit: `arm_par8` (SIMD-Bytes, nicht
+  inline) macht ~40 % eines kurzlebigen Gast-Threads aus, der neben
+  `y2r` laeuft (Filmdekodierung); nicht geaendert.
+* Kritischer Pfad ist der GX-Worker: froenborg Dialog aktiv ~47 %
+  `hw_d3d11.c` (`cov_row_span` 18 %, `hw_triangles` 17 %, `memcmp` 10 %),
+  16 % VS-Interpreter (`p_shader_run` 11,6 %, `p_out_vertex` 3,4 %), 14 %
+  sonst `gpu.c` (Clipping, Dreiecks-Setup). Die VS-Worker (Raster-Pool)
+  rechnen den Rest des Vertex-Shadings parallel. Echtzeit (CPU-Zeit je
+  Thread, Skala 3): froenborg GX-Worker 67 %, Raster-Pool 47 % eines Kerns;
+  bostonius 41 % bzw. 22 %.
+* Die groessten verbleibenden CPU-Posten liegen in `hw_d3d11.c`
+  (Abdeckung/Schichten, Zustandsvergleiche) - nicht Teil dieses Pakets
+  (parallel Arbeitspaket 13).
+
+**Optimierungsstufe -O1 -> -O2: wirkungslos.** `zig cc` bildet -O1, -O2
+und -O3 alle auf ReleaseFast ab und ruft clang mit `-O2` auf (`zig cc
+-###`; -O0 waere Debug mit UBSan). port.exe aus -O1 und -O2 (inkl.
+gen_boot.o neu uebersetzt, 557 s) unterscheiden sich nur in 20 Bytes
+(Zeitstempel/PDB-Kennung). `tools/build.py` steht jetzt auf `-O2` (gleiche
+Ausgabe, ehrliche Angabe). Damit gibt es keine neue UB-Angriffsflaeche
+durch hoehere Stufen; -fno-strict-aliasing/-fwrapv nicht noetig. Hinweis:
+`zig cc` baut fuer den Prozessor des Bau-Rechners (hier znver4, mit FMA)
+und clang zieht mit `-ffp-contract=on` `a * b + c` innerhalb eines
+Ausdrucks zu FMA zusammen (z. B. Viewport-Abbildung in `p_raster_tri`).
+Auf einem Rechner ohne FMA gebaut koennen Bilder daher minimal anders
+ausfallen - bestehend, nicht geaendert.
+
+**Vertex-Shader-Interpreter vorab dekodiert und 4-fach (SSE):**
+`p_vs_prepare` dekodiert Programm + Swizzles einmal je Programmstand
+(Gueltigkeit per memcmp von `code_words` Woertern und den 128
+adressierbaren Swizzles, je Draw im aufrufenden Thread), `p_vs_execute_dec`
+fuehrt mit vorab bestimmten Quellen/Zielen, Selektoren, Masken und
+Negation aus; ADD/MUL/MAD/MAX/MIN/SGE/SLT/MOV vierfach mit
+`mulps/addps/maxps/minps` (komponentenweise dieselbe IEEE-Operation; maxps
+liefert genau `a > b ? a : b`), DP-Summen skalar in derselben Reihenfolge.
+Flusskontrolle unveraendert (Kopie). Genutzt nur fuer die
+Vertex-Shading-Jobs der Draws (`p_vs_batch`); GS, Immediate-Modus und der
+serielle Pfad bleiben beim Referenz-Interpreter, `tests/vs_test.py`
+vergleicht beide.
+
+* NaN-Nutzlast: Treffen zwei NaN-Operanden aufeinander, liefert x86 die
+  NaN des ersten Maschinenoperanden; welcher das ist, waehlt der Compiler
+  (kommutativ). Der unveraenderte Referenz-Interpreter liefert mit -O0 und
+  -O2 uebersetzt an 29 von 12,3 Mio. Ausgabewerten (Zufallsprogramme,
+  `scratch/vsref.c`) andere NaN-Bits - die Nutzlast war also nie
+  festgelegt. `vs_selftest.c` vergleicht deshalb bitgleich ausser "beide
+  NaN" (gezaehlt und ausgegeben), alle anderen Werte bitgleich.
+* Mikro-Benchmark mit den echten Programmen aus froenborg (5 Programme,
+  Uniforms/Attribute aus dem Lauf, gewichtet mit 27 Mio. Vertices):
+  752 -> 508-530 ns je Vertex (x1,42-1,51). Gezaehlt: das schwerste
+  Programm hat 132 Befehle, davon 52 DP3/DP4, 24 relativ adressiert.
+  Verworfen: Schreibmaske verzweigungsfrei per Blend (x1,32, langsamer);
+  `p_out_vertex` mit einmal je Draw gebauter Semantik-Tabelle (10,0 ->
+  9,4 ns je Vertex, nicht der Rede wert).
+
+**Messung master (ceb3c33) gegen Branch**, abwechselnd je Lauf (A/B/B/A...),
+je Lauf eigene Messsperre; der zweite Agent (Arbeitspaket 13) liess
+waehrenddessen zeitweise Bildvergleichslaeufe laufen, deshalb streuen
+Wandzeiten stark. Robust: CPU-Zyklen des GX-Workers je Gast-Frame
+(`HLE_GXSTAT`, `QueryThreadCycleTime`) und CPU-Zeit je Thread
+(`GetThreadTimes`, Rolle = Startfunktion des Threads). Je 3 Laeufe, Mittel
+(Einzelwerte):
+
+| Messung | master | Branch |
+|---|---|---|
+| froenborg deterministisch bis g5400: Wandzeit | 244,6 s (243-248) | 198,0 s (163-247) |
+| dto. GX-Worker MZyklen/Gast-Frame (Dialog g4500-5400) | 97,0 (95,4-98,8) | 90,5 (88,9-93,6) |
+| froenborg Echtzeit Skala 3 (g4500-5600): Gast-fps (min je 5 s) | 30,0 (28,2) | 30,0 (28,2) |
+| dto. GX ms/Frame, MZyklen/Frame | 25,0 / 94,6 | 23,2 / 88,3 |
+| dto. CPU-Zeit (Kern-%): gesamt / GX-Worker / Raster-Pool / Gast-Threads | 132 / 68 / 48 / 3,5 | 115 / 63 / 36 / 3,1 |
+| bostonius Echtzeit Skala 3 (g9100-10600): Gast-fps (min je 5 s) | 29,8 (28,1) | 30,0 (28,0) |
+| dto. GX ms/Frame, MZyklen/Frame | 17,0 / 57,3 | 16,8 / 56,2 |
+| dto. CPU-Zeit: gesamt / GX-Worker / Raster-Pool / Gast-Threads | 83 / 42 / 22 / 3,4 | 77 / 40 / 16 / 3,6 |
+
+* Spiel begrenzt beide Szenen auf 30 Gast-fps; der Gewinn ist Abstand zur
+  33-ms-Schwelle (froenborg GX -1,8 ms je Gast-Frame) und ~17 bzw. ~7
+  Prozentpunkte eines Kerns weniger CPU-Zeit. `[perf]`-Bloecke: die
+  deterministische Blockzahl ist fest (froenborg ~318,4 Mio.), Bloecke/s
+  folgen daher nur der Wandzeit (master ~1,30, Branch ~1,61 Mio./s, mit
+  obiger Streuung).
+* Bilder: native Bildfolgen bitgleich zu master (`--every 50`):
+  froenborg 89/89, raetsel1 89/89, bostonius Skala 1 230/230 und Skala 3
+  230/230, titel 51/51, fixture-raetsel1 `--target 7500` 150/150,
+  Software-Renderer froenborg 89/89. `--repro` froenborg und raetsel1 je
+  89/89. Frontier 10/10, keine Divergenz, 0 Patches.
+* Bau: gen_boot.c unveraendert (Uebersetzung 557 s, gleiche Befehlszeile
+  wie bisher), port.exe 31 150 080 -> 31 158 272 Byte.
+
 ## Daily Puzzle / SpotPass-Download (2026-11-27, Branch boss-service, in master a2984da)
 
 Weg: Titel -> Bonuses (Slot waehlen) -> Daily Puzzle -> Begruessung

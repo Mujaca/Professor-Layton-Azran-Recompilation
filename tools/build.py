@@ -114,7 +114,12 @@ class gen_lock:
 
 
 def cflags():
-    flags = ["-std=c11", "-O1"]
+    # zig cc bildet -O1, -O2 und -O3 alle auf seinen ReleaseFast-Modus ab und
+    # ruft clang dann mit -O2 auf (`zig cc -###`); frueher stand hier -O1 mit
+    # demselben Ergebnis (port.exe bis auf Zeitstempel/PDB-Kennung
+    # bytegleich, Arbeitspaket 14). -O0 waere Debug mit UBSan.
+    # Zielprozessor ist wie bei zig cc ueblich der Bau-Rechner (native).
+    flags = ["-std=c11", "-O2"]
     for inc in INCLUDES:
         flags += ["-I", os.path.join(RUNTIME, inc)]
     return flags

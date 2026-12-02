@@ -10,7 +10,10 @@
  * Position bitgleich (memcmp) zur seriellen Referenz sein -- mit
  * Worker-Pool (parallel) und ohne (seriell, nur Deduplizierung). Zusaetzlich
  * muss die Zahl der gerechneten Vertices der Zahl eindeutiger Indizes
- * entsprechen.
+ * entsprechen. Seit Arbeitspaket 14 rechnen die Draw-Jobs mit dem vorab
+ * dekodierten 4-fach-Interpreter (p_vs_execute_dec), der serielle Pfad mit
+ * dem Referenz-Interpreter (p_vs_execute) - der Test vergleicht damit auch
+ * beide Interpreter (Ausnahme NaN-Nutzlast, siehe same_outs).
  *
  *   python tests/vs_test.py [Faelle]
  */
@@ -150,6 +153,26 @@ static void random_regs(void)
     }
 }
 
+/* Bitgleich je Komponente; einzige Ausnahme: beide Werte NaN mit anderer
+ * Nutzlast/anderem Vorzeichen. Treffen zwei NaN-Operanden aufeinander, liefert
+ * x86 die NaN des ersten Maschinenoperanden - welcher das ist, waehlt der
+ * Compiler (a * b ist kommutativ): schon der unveraenderte Referenz-
+ * Interpreter liefert mit -O0 und -O2 uebersetzt an solchen Stellen andere
+ * NaN-Bits (Arbeitspaket 14, docs/GAME_NOTES.md). Gezaehlt und ausgegeben. */
+static unsigned long long g_nan_only;
+static int same_outs(const float a[16][4], const float b[16][4], int *nan_only)
+{
+    int r, k, ok = 1;
+    for (r = 0; r < 16; r++)
+        for (k = 0; k < 4; k++) {
+            if (memcmp(&a[r][k], &b[r][k], 4) == 0) continue;
+            if (a[r][k] != a[r][k] && b[r][k] != b[r][k]) { (*nan_only)++; continue; }
+            ok = 0;
+        }
+    if (*nan_only) g_nan_only++;
+    return ok;
+}
+
 static int run_case(ArmCpu *c, unsigned char *mem, int indexed, uint32_t nv, int u16,
                     int par)
 {
@@ -198,7 +221,8 @@ static int run_case(ArmCpu *c, unsigned char *mem, int indexed, uint32_t nv, int
         bad++;
     }
     for (i = 0; i < nv; i++) {
-        if (memcmp(ref[i], g_vd_outs[g_vd_slot[i]], sizeof(ref[i])) != 0) {
+        int nan_only = 0;
+        if (!same_outs(ref[i], g_vd_outs[g_vd_slot[i]], &nan_only)) {
             if (bad < 3) {
                 int r, k;
                 printf("  FEHL Position %u (idx=%d par=%d nv=%u):", i, indexed, par, nv);
@@ -257,8 +281,9 @@ int main(int argc, char **argv)
         fails++;
     }
     printf("%s Vertex-Shading parallel/dedupliziert gegen seriell: %d/%d Faelle "
-           "abweichend, %llu Vertices parallel\n", fails ? "FEHL" : "OK  ", fails, total,
-           g_vd_par_n - par0);
+           "abweichend, %llu Vertices parallel, %llu Positionen nur mit anderer "
+           "NaN-Nutzlast\n", fails ? "FEHL" : "OK  ", fails, total, g_vd_par_n - par0,
+           g_nan_only);
     printf(fails ? "FEHLGESCHLAGEN (%d)\n" : "ALLE OK\n", fails);
     return fails ? 1 : 0;
 }
