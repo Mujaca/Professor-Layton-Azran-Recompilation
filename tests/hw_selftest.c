@@ -2069,6 +2069,125 @@ static void test_async_gpu(void)
     CloseHandle(sec);
 }
 
+/* --- Texturen ueber verzoegerten DisplayTransfers (Arbeitspaket 13) ------
+ * Szene B ins FB (ausstehendes RGBA8-Ergebnis), dann ein DisplayTransfer
+ * aus dem FB (verzoegert: Eintrag ueber dem Ziel), dann eine Textur ueber
+ * dem Transferziel (Fenster B in tex_overlay; im Spiel reicht eine
+ * 512x1024-Textur in den Framebuffer eines verzoegerten Transfers). Fall
+ * "Ziel + Transfer": DisplayTransfer FB -> FB+1024 (RGBA8), Textur 16x32
+ * ueber beiden (Fenster A und B in einem Durchgang). Vergleich mit dem
+ * synchronen Ablauf (ohne Zweitansicht: sofort gelesen, CPU-Transfer):
+ * Texturergebnis und Transferziel bitgleich, Quelle und Ziel bleiben bis zum
+ * ersten Zugriff ungelesen (geschuetzt). */
+#define AX_OUT 0x00074000u                 /* Transferziel (eigene Seite) */
+
+static void ax_draw_tex(ArmCpu *c, uint32_t off, uint32_t fmt, uint32_t th)
+{
+    static const HwVertex quad[6] = {
+        {{-1.0f, -1.0f, 0.0f, 1.0f}, {1, 1, 1, 1}, {{0.0f, 0.0f}, {0, 0}, {0, 0}}},
+        {{ 1.0f, -1.0f, 0.0f, 1.0f}, {1, 1, 1, 1}, {{1.0f, 0.0f}, {0, 0}, {0, 0}}},
+        {{ 1.0f,  1.0f, 0.0f, 1.0f}, {1, 1, 1, 1}, {{1.0f, 1.0f}, {0, 0}, {0, 0}}},
+        {{-1.0f, -1.0f, 0.0f, 1.0f}, {1, 1, 1, 1}, {{0.0f, 0.0f}, {0, 0}, {0, 0}}},
+        {{ 1.0f,  1.0f, 0.0f, 1.0f}, {1, 1, 1, 1}, {{1.0f, 1.0f}, {0, 0}, {0, 0}}},
+        {{-1.0f,  1.0f, 0.0f, 1.0f}, {1, 1, 1, 1}, {{0.0f, 1.0f}, {0, 0}, {0, 0}}},
+    };
+    HwDrawState st;
+    hw_list_begin();
+    hw_test_state(&st, c, AG_FB2, 0u);
+    st.tex[0].enabled = 1;
+    st.tex[0].offset = off;
+    st.tex[0].bytes = 16u * th * (fmt == 0u ? 4u : 3u);
+    st.tex[0].format = fmt;
+    st.tex[0].width = 16u;
+    st.tex[0].height = th;
+    st.tev_src[0] = 0x00030003u;             /* Replace(Texture0) */
+    hw_begin_draw(&st);
+    hw_triangles(quad, 6);
+    hw_publish();
+}
+
+typedef struct {
+    uint32_t src, dst;      /* Offsets */
+    uint32_t a3, a4, a5;    /* Eingangs-/Ausgangsgroesse, Flags */
+    uint32_t tex, tfmt, th; /* Textur ueber dem Ziel */
+    const char *name;
+} AxCase;
+
+/* out: Texturergebnis (1024 B), Transferziel (2048 B) */
+static void ax_run(ArmCpu *c, unsigned char *a, unsigned char *b, int async, const AxCase *k,
+                   unsigned char *out, int *prot)
+{
+    uint32_t w[8];
+    int i;
+    hw_set_guest_alias(async ? a : NULL, async ? b : NULL, async ? 0x400000u : 0u);
+    gpu_pica_reset();
+    gpu_pica_set_render_hw(1);
+    memset(a + FB, 0, 1024);
+    memset(a + FB + 1024, 0x5A, 1024);
+    memset(a + DEPTH, 0xFF, 16 * 16 * 4);
+    for (i = 0; i < 2048; i++) a[AX_OUT + i] = (unsigned char)(i * 29u + 7u);
+    memset(a + AG_FB2, 0, 1024);
+    gpu_run_pica_list(c, LIST, scene_b(c));
+    memset(w, 0, sizeof(w));
+    w[1] = k->src; w[2] = k->dst;
+    w[3] = k->a3; w[4] = k->a4; w[5] = k->a5;
+    gpu_gsp_display_transfer_cmd(c, w);
+    prot[0] = ag_noaccess(a + k->dst);
+    ax_draw_tex(c, k->tex, k->tfmt, k->th);
+    prot[1] = ag_noaccess(a + k->dst) && ag_noaccess(a + FB);
+    memcpy(out, a + AG_FB2, 1024);
+    memcpy(out + 1024, a + k->dst, 2048);
+    hw_guest_access(a, 0x400000u, 2, "test");     /* alles zurueck vor dem Umschalten */
+    hw_set_guest_alias(NULL, NULL, 0);
+}
+
+static void test_async_xfer(void)
+{
+    enum { SZ = 0x400000 };
+    static const AxCase cv[] = {
+        { FB, AX_OUT, (16u << 16) | 16u, (16u << 16) | 16u, 0x00001001u, AX_OUT, 0u, 16u,
+          "DisplayTransfer RGB8 + Flip (wie im Spiel)" },
+        { FB, AX_OUT, (16u << 16) | 16u, (16u << 16) | 16u, 0x00000000u, AX_OUT, 1u, 16u,
+          "DisplayTransfer RGBA8, Textur RGB8" },
+        { FB, AX_OUT, (16u << 16) | 16u, (16u << 16) | 16u, 0x01002000u, AX_OUT, 0u, 16u,
+          "DisplayTransfer RGB565, 2x1-Mittelung" },
+        { FB, AX_OUT, (16u << 16) | 16u, (16u << 16) | 16u, 0x02004001u, AX_OUT, 0u, 16u,
+          "DisplayTransfer RGBA4, 2x2-Mittelung + Flip" },
+        { FB, AX_OUT, (16u << 16) | 16u, (16u << 16) | 16u, 0x00003000u, AX_OUT, 0u, 16u,
+          "DisplayTransfer RGB5A1" },
+        { FB, FB + 1024u, (16u << 16) | 16u, (16u << 16) | 16u, 0x00000000u, FB, 0u, 32u,
+          "DisplayTransfer FB -> FB+1024, Textur ueber Ziel und Transfer" },
+    };
+    static unsigned char ref[3072], got[3072];
+    HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_COMMIT,
+                                    0, SZ, NULL);
+    unsigned char *a = NULL, *b = NULL;
+    ArmCpu c2;
+    int prot[2], dummy[2], i;
+    char msg[220];
+    if (sec != NULL) {
+        a = (unsigned char *)MapViewOfFile(sec, FILE_MAP_ALL_ACCESS, 0, 0, SZ);
+        b = (unsigned char *)MapViewOfFile(sec, FILE_MAP_ALL_ACCESS, 0, 0, SZ);
+    }
+    check(a != NULL && b != NULL, "Transfer-Textur: Gastspeicher mit Zweitansicht");
+    if (a == NULL || b == NULL) return;
+    memset(&c2, 0, sizeof(c2));
+    arm_cpu_init(&c2, a, SZ);
+    for (i = 0; i < (int)(sizeof(cv) / sizeof(cv[0])); i++) {
+        memset(ref, 0, sizeof(ref));
+        memset(got, 0, sizeof(got));
+        ax_run(&c2, a, b, 0, &cv[i], ref, dummy);
+        ax_run(&c2, a, b, 1, &cv[i], got, prot);
+        snprintf(msg, sizeof(msg), "Transfer-Textur %s: Ziel und Quelle bleiben ungelesen, "
+                 "Textur und Transferziel bitgleich", cv[i].name);
+        check(prot[0] && prot[1] && any_nonzero(ref, 1024) &&
+                  memcmp(ref, got, sizeof(ref)) == 0, msg);
+    }
+    UnmapViewOfFile(a);
+    UnmapViewOfFile(b);
+    CloseHandle(sec);
+}
+
 static int tf_render(ArmCpu *c, int scale, int filt, unsigned char *guest,
                      unsigned char *hd, int hd_cap, int *w, int *h)
 {
@@ -2873,6 +2992,7 @@ int main(int argc, char **argv) {
     test_texture_filter(&c);
     test_async();
     test_async_gpu();
+    test_async_xfer();
 
     {
         unsigned long long nd = 0, nf = 0;

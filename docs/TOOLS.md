@@ -528,7 +528,8 @@ fremder Last und eignen sich fuer A/B-Vergleiche von CPU-Optimierungen),
 veroeffentlichten GPU-Ergebnisse, davon ohne Lesen verworfen (MemoryFill
 ueberschreibt sie ganz), noch offene, dazu (Folgeschritt) `gpu_transfer`
 (DisplayTransfers, die selbst veroeffentlicht statt gerechnet wurden),
-`gpu_textur` (Texturzeilen aus der GPU-Kopie eines ausstehenden Ziels) und
+`gpu_textur` (Texturzeilen aus der GPU-Kopie eines ausstehenden Ziels bzw.,
+seit Arbeitspaket 13, eines verzoegerten DisplayTransfers) und
 `gestutzt` (MemoryFill ueber Anfang/Ende eines Ergebnisses ohne Lesen); je
 Anlass des Ruecklesens die Zahl,
 `warten_ms` auf die GPU und `abstand_us` seit der Veroeffentlichung. Anlaesse:
@@ -613,6 +614,9 @@ gestapelte Alpha-Ebenen (PICA-Ganzzahlrundung), Kanten auf halben Pixeln
 (1/16-Einrasten) und das 2:1-Dialog-Composite (240x400, Textur 512x1024,
 jede Pixelmitte auf einer Texelgrenze; X2 prueft die exakte Texelwahl und
 schlaegt nur auf echter GPU ohne den Fix fehl, WARP interpoliert exakt).
+"Transfer-Textur" (Arbeitspaket 13): Textur ueber einem verzoegerten
+DisplayTransfer (Formate, Mittelung, Flip, Textur ueber Ziel und Transfer)
+gegen den synchronen Ablauf, bitgleich und ohne Ruecklesen.
 
 ```powershell
 python tests/hw_test.py          # D3D11-Hardware, Fallback WARP
