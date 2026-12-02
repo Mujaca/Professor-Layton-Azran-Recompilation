@@ -48,7 +48,7 @@ Azahar-Referenz (`reports/azahar_trace.txt`) und meldet:
 
 Ab M4 sind Bildvergleiche zulässig, vorher nicht.
 
-## Stand und nächste Arbeitspakete (Stand 2026-11-30, master 3223bd8)
+## Stand und nächste Arbeitspakete (Stand 2026-12-02, master 0364322)
 
 | # | Stand | Beleg |
 |---|---|---|
@@ -232,7 +232,7 @@ Ab M4 sind Bildvergleiche zulässig, vorher nicht.
     Shader-Blending einen eigenen Batch samt Momentaufnahme erzwang; dazu
     wartete das Laden jedes (per MemoryFill geloeschten) Ziels per
     Map(WRITE) auf die GPU.
-    Stand 2026-12-01 (Branch alpha-batch, nicht in master): umgesetzt.
+    Stand 2026-12-02 (in master, Merge 0364322, Review-Fix 9b68e82, v0.3.1): umgesetzt.
     Dreiecke in Schichten statt Batch je Ueberdeckung (je Pixel gleiche
     Reihenfolge, exakt), gleichfoermig gefuellte Ziele per Clear statt
     Upload, Present gibt `hw_lock` frei, solange es warten muesste.
