@@ -1,5 +1,9 @@
 # GAME_NOTES - Spielbeobachtungen (unveraenderter Spielcode)
 
+> Seit 2026-12-26 liegen Recompiler, Runtime und deren Tests im Submodul
+> `core/`. Aeltere Pfade in diesem Dokument (`runtime/`, `tools/recomp/`,
+> `tests/`, `third_party/`) sind relativ zu `core/` zu lesen.
+
 Kurz halten. Nur belegte Beobachtungen aus Laeufen des natuerlichen Boots.
 
 ## Boot-Szenenfolge (Port, Host-Frames bei ~59,5 Hz)

@@ -1,5 +1,9 @@
 # WORKAROUNDS – technische Schuld
 
+> Seit 2026-12-26 liegen Recompiler, Runtime und deren Tests im Submodul
+> `core/`. Aeltere Pfade in diesem Dokument (`runtime/`, `tools/recomp/`,
+> `tests/`, `third_party/`) sind relativ zu `core/` zu lesen.
+
 Alles, was vom **unveränderten Spielcode auf korrekter 3DS-Semantik** abweicht.
 Ziel ist eine leere Liste (Meilenstein M8). Neue Einträge nur mit Begründung
 und vermuteter Ursache. Jeder entfernte Eintrag ist echter Fortschritt.
@@ -43,14 +47,15 @@ den JP-Eintrag, nie den von EUR verwendeten Index 2.
 
 `tools/fix_romfs_cycles.py` und `tools/rebuild_romfs_hash.py` waren
 Workarounds am Image und sind entfernt (2026-11-24); der Port liest jetzt
-`out/romfs_image.bin`, wie es aus der ROM extrahiert wird. `tools/romfs_image.py`
-setzt zwar noch die IVFC-Größen, die Engine liest diese Bytes aber nicht:
+`out/romfs_image.bin`, wie es aus der ROM extrahiert wird. Das fruehere
+`tools/romfs_image.py` setzte zwar noch die IVFC-Größen (der Core nicht mehr), die Engine liest diese Bytes aber nicht:
 Alle Lesezugriffe beginnen per `+0x1000` beim Level-3-Header (siehe §6,
 RomFS-Mount), sodass die IVFC-Bytes nur toter Ballast im Image sind.
 
-## 2. Block-Hooks im Recompiler – `tools/workarounds/block_hooks.json` (0)
+## 2. Block-Hooks im Recompiler (0)
 
-**Leer.** Entfernt wurden `0x1079D0`/`0x107A30` (IPC-Reply-Größe),
+**Leer**, die Datei `block_hooks.json` ist mit dem Core-Umbau entfallen;
+spielspezifischer Code gehoert seitdem nach `port/*.c`. Entfernt wurden `0x1079D0`/`0x107A30` (IPC-Reply-Größe),
 `0x11A818` (Busy-Wait), `0x399244` (Stack-Slot) und der Hook nach
 `bl 0x287DD4` (Allocator-Ersatz). Beleg: Build ohne alle Hooks, Frontier
 bleibt 9/10 (boss:U). Die Kernel-Synchronisation (`runtime/kernel/hle.c`)
@@ -60,9 +65,10 @@ die Hooks vorher ersetzt haben.
 Früher entfernt: `0x12E1E4`/`0x12E1F0` (`arm_mutex_bootstrap`) – `ARM_WATCH`
 zeigte im gesamten Boot 0 Treffer (toter Code).
 
-## 3. Textersetzungen im generierten C – `tools/workarounds/gen_patches.py` (0)
+## 3. Textersetzungen im generierten C (0)
 
-**Leer** (2026-11-24). Die letzte Ersetzung – `fn_0028EE00` verglich die
+**Leer** (2026-11-24), das Skript `gen_patches.py` ist mit dem Core-Umbau
+entfallen. Die letzte Ersetzung – `fn_0028EE00` verglich die
 srv-Namenslänge mit `cmp r2,#8`, ersetzt durch `#9` – ist entfernt.
 
 **Beleg, dass sie unnötig war:** `[srvname]`-Log (Diagnose, `HLE_LOG`) im

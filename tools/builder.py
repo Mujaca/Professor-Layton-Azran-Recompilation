@@ -8,7 +8,7 @@ dem eingebetteten Python aufgerufen, funktioniert aber genauso im Repo.
 `build` legt unter <ordner> dasselbe Layout an wie das Repo
 (<ordner>/out/port.exe, out/exefs/, out/romfs/, out/romfs_image.bin), damit
 port.exe unveraendert laeuft (Datenpfade relativ zu <ordner>, siehe
-runtime/main.c data_root_fallback). Zwischenstaende (gen_boot.c/.o,
+core/runtime/main.c data_root_fallback). Zwischenstaende (gen_boot.c, Objektdateien,
 zig-Cache) liegen in <ordner>/build und werden nach Erfolg geloescht.
 
 Der Dump wird nur gelesen, nie kopiert oder veraendert.
@@ -25,7 +25,6 @@ Meldungen fuer den Nutzer sind englisch (Paket fuer Endnutzer).
 import argparse
 import hashlib
 import os
-import re
 import shutil
 import struct
 import subprocess
@@ -37,7 +36,7 @@ TOOLS = os.path.dirname(os.path.abspath(__file__))
 # --- Kennung der unterstuetzten Ausgabe (EUR-Modul) ---------------------------
 # Programm-ID und Produktcode stehen unverschluesselt im NCCH-Kopf (0x118,
 # 0x150). Der SHA-256 des (komprimierten) ExeFS-.code ist der des Dumps, aus
-# dem tools/recomp/seeds.txt und alle Adressen im Repo stammen; er steht auch
+# dem seeds.txt und alle Adressen im Repo stammen; er steht auch
 # im ExeFS-Kopf des Dumps selbst. Kein Spielinhalt, nur Pruefsummen.
 EUR_PROGRAM_ID = 0x00040000000F3000
 EUR_PRODUCT = "CTR-P-AL6P"
@@ -145,10 +144,8 @@ def check_dump(path, code_sha256=CODE_SHA256):
 
 STEPS = [  # (Titel, Gewicht in % der Gesamtzeit, grob gemessen)
     ("Checking the dump", 2),
-    ("Extracting ExeFS", 2),
-    ("Extracting RomFS files", 16),
-    ("Extracting RomFS image", 8),
-    ("Recompiling and compiling (takes several minutes)", 70),
+    ("Extracting the game data", 5),
+    ("Recompiling and compiling (takes several minutes)", 91),
     ("Cleaning up", 2),
 ]
 
@@ -240,44 +237,26 @@ def cmd_build(a):
     env = dict(os.environ, PYTHONIOENCODING="utf-8",
                ZIG_GLOBAL_CACHE_DIR=os.path.join(build, "zig-cache"),
                ZIG_LOCAL_CACHE_DIR=os.path.join(build, "zig-cache"))
-    tools = TOOLS
+    # game.json und seeds.txt beschreiben das Spiel fuer den Core.
+    for name in ("game.json", "seeds.txt"):
+        shutil.copyfile(os.path.join(os.path.dirname(TOOLS), name), os.path.join(game, name))
 
     prog.step(1)
-    if not run_step([os.path.join(tools, "extract.py"), "--rom", rom, "--out", out,
-                     "--reports", os.path.join(build, "reports")], env):
-        fail("Extracting the ExeFS failed (see log).")
-
-    prog.step(2)
-    pat = re.compile(r"^\s*(\d+)/(\d+) ")
-
-    def romfs_line(line):
-        m = pat.match(line)
-        if m and int(m.group(2)):
-            prog.part(int(m.group(1)) / int(m.group(2)))
-    if not run_step([os.path.join(tools, "extract_romfs.py"), "--rom", rom, "--out", out],
-                    env, romfs_line):
-        fail("Extracting the RomFS files failed (see log).")
-
-    prog.step(3)
-    if not run_step([os.path.join(tools, "romfs_image.py"), rom,
-                     os.path.join(out, "romfs_image.bin")], env):
-        fail("Extracting the RomFS image failed (see log).")
-
-    prog.step(4)
-    def build_line(line):
-        if "kompiliere gen_boot.c" in line:
-            prog.part(0.15)
-        elif "gen_boot.o aktuell" in line:
-            prog.part(0.9)
     t_build = time.time()
-    if not run_step([os.path.join(tools, "build.py"), "--out-dir", out,
-                     "--build-dir", build], env, build_line):
+
+    def build_line(line):
+        if line.startswith("code_decomp.bin:"):      # entpackt, jetzt der Recompiler
+            prog.step(2)
+        elif line.startswith("geschrieben:") and "gen_boot.c" in line:
+            prog.part(0.5)
+    if not run_step([os.path.join(TOOLS, "build.py"), "--prepare", "--game", game,
+                     "--rom", rom], env, build_line):
         fail("Building port.exe failed (see log).")
     if not os.path.isfile(exe):
         fail("Building port.exe failed: %s is missing." % exe)
     emit("build step: %.0f s" % (time.time() - t_build))
 
-    prog.step(5)
+    prog.step(3)
     if not a.keep_build:
         shutil.rmtree(build, ignore_errors=True)
     emit("@progress 100")
@@ -300,7 +279,7 @@ def main(argv=None):
     b.add_argument("rom")
     b.add_argument("--game", required=True, help="Zielordner (enthaelt danach out/port.exe)")
     b.add_argument("--keep-build", action="store_true",
-                   help="gen_boot.c/.o und zig-Cache in <game>/build behalten")
+                   help="erzeugten Code und zig-Cache in <game>/build behalten")
     a = ap.parse_args(argv)
     return cmd_check(a) if a.cmd == "check" else cmd_build(a)
 

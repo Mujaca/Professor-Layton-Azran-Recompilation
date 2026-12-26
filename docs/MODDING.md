@@ -1,5 +1,9 @@
 # Modding – Entwurf (Arbeitspaket 5)
 
+> Seit 2026-12-26 liegen Recompiler, Runtime und deren Tests im Submodul
+> `core/`. Aeltere Pfade in diesem Dokument (`runtime/`, `tools/recomp/`,
+> `tests/`, `third_party/`) sind relativ zu `core/` zu lesen.
+
 Stand 2026-11-26, vom Nutzer als Entwurf festgehalten. Noch kein
 Meilenstein; Abnahmekriterien legt der Mensch in `docs/ROADMAP.md` fest.
 Anleitung fuer Mod-Nutzer und -Autoren (englisch):

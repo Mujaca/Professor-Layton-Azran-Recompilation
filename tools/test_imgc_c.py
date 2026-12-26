@@ -1,4 +1,4 @@
-"""Regressionstest fuer runtime/gpu/imgc.c (IMGC: ETC1, 24/32 bpp, Kachelordnung).
+"""Regressionstest fuer core/runtime/gpu/imgc.c (IMGC: ETC1, 24/32 bpp, Kachelordnung).
 
   python tools/test_imgc_c.py
 
@@ -14,6 +14,8 @@ import struct
 import subprocess
 import sys
 
+import corepath
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = os.path.join(ROOT, 'tools', 'out')
 EXE = os.path.join(TMP, 'imgc_dump.exe')
@@ -24,8 +26,8 @@ def build():
     import ziglang
     zig = os.path.join(os.path.dirname(ziglang.__file__), 'zig.exe')
     os.makedirs(TMP, exist_ok=True)
-    cmd = [zig, 'cc', '-std=c11', '-O1', '-I', os.path.join(ROOT, 'runtime', 'gpu'),
-           os.path.join(ROOT, 'runtime', 'gpu', 'imgc.c'),
+    cmd = [zig, 'cc', '-std=c11', '-O1', '-I', os.path.join(corepath.RUNTIME, 'gpu'),
+           os.path.join(corepath.RUNTIME, 'gpu', 'imgc.c'),
            os.path.join(ROOT, 'tests', 'imgc_dump.c'), '-o', EXE]
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode != 0:

@@ -19,8 +19,9 @@ Paketinhalt (ZIP-Wurzel LaytonBuilder-<version>/):
   BUILDINFO.txt            Commit, Artefakte mit SHA-256
   python/                  eingebettetes Python, Lib/site-packages mit
                            pyctr, pycryptodomex, capstone, ziglang;
-                           pythonXY._pth: Suchpfad inkl. ..\\src\\tools
-  src/                     LICENSE, tools/ (nur Baupfad), runtime/, third_party/
+                           pythonXY._pth: Suchpfad inkl. src\\tools, src\\core\\tools
+  src/                     LICENSE, game.json, seeds.txt, tools/ (nur Baupfad),
+                           core/ (Submodul: Recompiler, Runtime, Lua)
 
 Reproduzierbar: feste Reihenfolge, Zeitstempel = Commitzeit von HEAD,
 deflate Stufe 9; der Starter wird mit festen Flags gebaut (zig/lld schreibt
@@ -74,15 +75,17 @@ ARTEFACTS = [
      "sha256": "69c3dfc3aff6a297ec4017aa904782c0e450eb988982d7f675d83edce27526fb", "license": "MIT (+ Lizenzen der mitgelieferten libc/libc++)"},
 ]
 
-# Quellen im Paket (git ls-files unter diesen Pfaden). Nur der Baupfad:
-# build.py, extract*.py, romfs_image.py, Recompiler, Workaround-Tabellen.
+# Quellen im Paket (git ls-files unter diesen Pfaden), je Git-Repo. Nur der
+# Baupfad: builder.py, build.py, Workaround-Tabelle und der Core (Submodul).
 SRC_PATHS = [
-    "LICENSE",
-    "tools/builder.py", "tools/build.py", "tools/extract.py", "tools/extract_romfs.py",
-    "tools/romfs_image.py", "tools/nokeys.py",
-    "tools/recomp/", "tools/workarounds/",
+    "LICENSE", "game.json", "seeds.txt",
+    "tools/builder.py", "tools/build.py", "tools/corepath.py", "tools/workarounds/",
+]
+CORE_PATHS = [
+    "LICENSE", "README.md", "tools/build.py", "tools/prepare.py", "tools/recomp/",
     "runtime/", "third_party/",
 ]
+REPOS = [("", SRC_PATHS), ("core/", CORE_PATHS)]      # (Praefix im Paket, Pfade)
 # Schutz gegen Spielinhalte im Paket (siehe .gitignore).
 FORBIDDEN_EXT = {".3ds", ".cia", ".cci", ".cxi", ".cfa", ".bin", ".fa", ".bcstm",
                  ".bcsar", ".moflex", ".bmp", ".png", ".wav"}
@@ -107,8 +110,8 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def git(*args):
-    return subprocess.run(["git"] + list(args), cwd=ROOT, capture_output=True, text=True,
+def git(*args, cwd=ROOT):
+    return subprocess.run(["git"] + list(args), cwd=cwd, capture_output=True, text=True,
                           check=True).stdout.strip()
 
 
@@ -225,17 +228,16 @@ def stage_installed(st, sp, project, version):
     return n
 
 
-def head_blobs(files):
+def head_blobs(repo, paths, files):
     """Inhalt aus HEAD (wie im Repo gespeichert, LF) fuer unveraenderte
     Dateien - unabhaengig von core.autocrlf des Arbeitsbaums."""
-    changed = set(git("diff", "--name-only", "HEAD", "--").splitlines())
-    tracked = [f for f in files if f not in changed]
-    known = set(git("ls-tree", "-r", "--name-only", "HEAD", "--", *SRC_PATHS).splitlines())
-    tracked = [f for f in tracked if f in known]
+    changed = set(git("diff", "--name-only", "HEAD", "--", cwd=repo).splitlines())
+    known = set(git("ls-tree", "-r", "--name-only", "HEAD", "--", *paths, cwd=repo).splitlines())
+    tracked = [f for f in files if f in known and f not in changed]
     if not tracked:
         return {}
     req = "".join("HEAD:%s\n" % f for f in tracked).encode("utf-8")
-    out = subprocess.run(["git", "cat-file", "--batch"], cwd=ROOT, input=req,
+    out = subprocess.run(["git", "cat-file", "--batch"], cwd=repo, input=req,
                          capture_output=True, check=True).stdout
     blobs, pos = {}, 0
     for f in tracked:
@@ -249,29 +251,34 @@ def head_blobs(files):
 def stage_sources(st):
     # versionierte + neue, nicht ignorierte Dateien (Test vor dem Commit);
     # unveraenderte aus HEAD, geaenderte/neue aus dem Arbeitsbaum
-    files = git("ls-files", "--cached", "--others", "--exclude-standard", "--",
-                *SRC_PATHS).splitlines()
-    blobs = head_blobs(files)
-    for rel in sorted(files):
-        ext = os.path.splitext(rel)[1].lower()
-        if ext in FORBIDDEN_EXT:
-            raise SystemExit("FEHLER: %s darf nicht ins Paket (Spielinhalt?)" % rel)
-        if rel in blobs:
-            data = blobs[rel]
-        else:
-            with open(os.path.join(ROOT, rel), "rb") as f:
-                data = f.read()
-        if len(data) > 4 << 20:
-            raise SystemExit("FEHLER: %s ist unerwartet gross" % rel)
-        st.add_bytes("src/" + rel, data)
-    return len(files)
+    count = 0
+    for prefix, paths in REPOS:
+        repo = os.path.join(ROOT, prefix)
+        files = git("ls-files", "--cached", "--others", "--exclude-standard", "--",
+                    *paths, cwd=repo).splitlines()
+        files = [f for f in files if os.path.isfile(os.path.join(repo, f))]
+        blobs = head_blobs(repo, paths, files)
+        for rel in sorted(files):
+            if os.path.splitext(rel)[1].lower() in FORBIDDEN_EXT:
+                raise SystemExit("FEHLER: %s%s darf nicht ins Paket (Spielinhalt?)" % (prefix, rel))
+            if rel in blobs:
+                data = blobs[rel]
+            else:
+                with open(os.path.join(repo, rel), "rb") as f:
+                    data = f.read()
+            if len(data) > 4 << 20:
+                raise SystemExit("FEHLER: %s%s ist unerwartet gross" % (prefix, rel))
+            st.add_bytes("src/" + prefix + rel, data)
+        count += len(files)
+    return count
 
 
 def write_pth(st, ver):
     # Eingebettetes Python ignoriert PYTHONPATH; der Suchpfad steht hier.
-    # ..\src\tools: recomp-Paket fuer "python -m recomp.cli" (tools/build.py).
+    # ..\src\core\tools: recomp-Paket fuer "python -m recomp.cli" (core/tools/build.py).
     st.add_bytes("python/%s._pth" % ver,
-                 ("%s.zip\r\n.\r\nLib\\site-packages\r\n..\\src\\tools\r\n" % ver).encode())
+                 ("%s.zip\r\n.\r\nLib\\site-packages\r\n..\\src\\tools\r\n"
+                  "..\\src\\core\\tools\r\n" % ver).encode())
 
 
 def stage_licenses(st, wheels, ver_info):
@@ -279,7 +286,7 @@ def stage_licenses(st, wheels, ver_info):
     lic["LICENSES/LaytonPort-GPL-3.0.txt"] = st.read("src/LICENSE")
     if "python/LICENSE.txt" in st.files:
         lic["LICENSES/Python/LICENSE.txt"] = st.read("python/LICENSE.txt")
-    lic["LICENSES/Lua/LICENSE"] = st.read("src/third_party/lua/LICENSE")
+    lic["LICENSES/Lua/LICENSE"] = st.read("src/core/third_party/lua/LICENSE")
     for project, version in wheels:
         prefix = "python/Lib/site-packages/%s-%s.dist-info/" % (project, version)
         for rel in sorted(st.files):
@@ -458,9 +465,12 @@ def main():
 
     t0 = time.time()
     st = Stage()
+    core = os.path.join(ROOT, "core")
+    if not os.path.isfile(os.path.join(core, "tools", "build.py")):
+        raise SystemExit("FEHLER: Submodul core fehlt: git submodule update --init core")
     commit = git("rev-parse", "HEAD")
     dirty = bool(git("status", "--porcelain", "--", *SRC_PATHS,
-                     "tools/starter/", "tools/make_builder.py"))
+                     "tools/starter/", "tools/make_builder.py", "core"))
     epoch = int(git("log", "-1", "--format=%ct"))
     version = git("rev-parse", "--short=10", "HEAD") + ("-dirty" if dirty else "")
     if dirty:
@@ -516,6 +526,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="mkbuilder-") as wd:
         build_starter(st, wd)
     info = ["LaytonBuilder package", "commit: %s%s" % (commit, " (dirty)" if dirty else ""),
+            "core commit: %s" % git("rev-parse", "HEAD", cwd=core),
             "stand-in (NOT FOR RELEASE): %s" % ("yes" if a.standin else "no"),
             "python: %s" % versions["python"], "artefacts:"]
     for name, h, _ in used:

@@ -21,7 +21,7 @@ Ablauf je Szene:
     um eine neue Fixture abzuleiten).
 
 port.exe laeuft dabei mit --deterministic (virtuelle Zeit, VBlank im
-Gleichschritt mit dem Host, runtime/kernel/vclock.h): zwei Laeufe liefern
+Gleichschritt mit dem Host, core/runtime/kernel/vclock.h): zwei Laeufe liefern
 dieselbe Bildfolge, unabhaengig von Renderer und Rechnerlast. --realtime
 schaltet das ab (Wanduhr; dann gelten die Szenen-Zeiten nicht).
 

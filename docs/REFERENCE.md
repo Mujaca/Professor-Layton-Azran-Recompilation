@@ -1,5 +1,9 @@
 # 3DS-Referenz (verifizierte Fakten)
 
+> Seit 2026-12-26 liegen Recompiler, Runtime und deren Tests im Submodul
+> `core/`. Aeltere Pfade in diesem Dokument (`runtime/`, `tools/recomp/`,
+> `tests/`, `third_party/`) sind relativ zu `core/` zu lesen.
+
 Nur allgemeine, belegte Fakten über die 3DS-Plattform bzw. dieses Spiel-Binary.
 Quellen: 3dbrew, libctru, Azahar-Quellcode (`tools/azahar`, nur Referenz).
 Keine Experiment-Tagebücher. Neue Einträge nur mit Quelle.

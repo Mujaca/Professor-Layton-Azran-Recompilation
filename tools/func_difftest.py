@@ -27,6 +27,8 @@ import struct
 import subprocess
 import sys
 
+import corepath
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "out", "funcdiff")
 CODE_BASE = 0x00100000
@@ -40,7 +42,7 @@ FLAG_NAMES = ("n", "z", "c", "v", "qflag", "ge", "t", "cpsr_mode",
 
 
 # --------------------------------------------------------------------------
-# Schnappschuss-Format (runtime/cpu/arm_trace.c: dump_state)
+# Schnappschuss-Format (core/runtime/cpu/arm_trace.c: dump_state)
 # --------------------------------------------------------------------------
 def read_snapshot(path):
     data = open(path, "rb").read()
@@ -149,7 +151,7 @@ def unicorn_pages(uc, addrs):
 
 
 # --------------------------------------------------------------------------
-# Port-Lauf (Harness gegen build/gen_boot.o)
+# Port-Lauf (Harness gegen build/obj/gen_*.o)
 # --------------------------------------------------------------------------
 HARNESS = r'''/* generiert von tools/func_difftest.py */
 #include <setjmp.h>
@@ -281,15 +283,13 @@ def build_harness(entry, snapshot):
     with open(src, "w", encoding="utf-8") as f:
         f.write(HARNESS % {"entry": entry, "hdr": HDR,
                            "nreg_off": HDR - 4})
-    obj = os.path.join(ROOT, "build", "gen_boot.o")
-    if not os.path.exists(obj):
-        raise SystemExit("build/gen_boot.o fehlt - zuerst 'python tools/build.py'")
+    objs = corepath.gen_objects(os.path.join(ROOT, "build"))
     exe = os.path.join(OUT, "harness.exe")
     import ziglang
     zig = os.path.join(os.path.dirname(ziglang.__file__), "zig.exe")
-    cmd = [zig, "cc", "-std=c11", "-O1", "-I", os.path.join(ROOT, "runtime", "cpu"),
-           src, os.path.join(ROOT, "runtime", "cpu", "arm_cpu.c"), obj,
-           "-o", exe]
+    cmd = [zig, "cc", "-std=c11", "-O1", "-I", os.path.join(corepath.RUNTIME, "cpu"),
+           src, os.path.join(corepath.RUNTIME, "cpu", "arm_cpu.c"),
+           os.path.join(corepath.RUNTIME, "cpu", "arm_hooks.c")] + objs + ["-o", exe]
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode != 0:
         print(p.stdout)

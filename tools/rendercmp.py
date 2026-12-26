@@ -29,7 +29,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-# Port-Layout (runtime/main.c, Screenshot 400x480): oben 400x240, unten
+# Port-Layout (core/runtime/main.c, Screenshot 400x480): oben 400x240, unten
 # 320x240 zentriert.
 SCREENS = {"top": (0, 0, 400, 240), "bottom": (40, 240, 320, 240)}
 T_SMALL = 8
