@@ -1,16 +1,42 @@
-# Professor Layton and the Azran Legacy – Static Recompilation
+# Professor Layton and the Azran Legacy – PC Port (Static Recompilation)
 
-A native Windows port of *Professor Layton and the Azran Legacy* (Nintendo 3DS,
-EUR release) built by **static recompilation** – no emulator at runtime.
-The game's ARM11 code is translated ahead of time into C (`core/tools/recomp`), and
-a custom runtime (`core/runtime/`) provides the 3DS kernel, system services, the
-PICA200 GPU (software rasterizer and a Direct3D 11 renderer), DSP audio and
-input. The [Azahar](https://github.com/azahar-emu/azahar) emulator served only
-as a reference for reading and comparing behaviour; none of its code is linked.
+A native Windows PC port of *Professor Layton and the Azran Legacy* (Nintendo
+3DS, European release), built by **static recompilation** – not an emulator.
+Play it in up to 10x resolution, with 60 or 120 FPS motion smoothing, mouse,
+keyboard or gamepad, and mods.
+
+**[Download the latest version](https://github.com/Mujaca/Professor-Layton-Azran-Recompilation/releases/latest)**
+· [How to install](#using-the-builder)
+· [Modding guide](docs/MODDING_GUIDE.md)
+· [FAQ](#faq)
 
 **This repository contains no game code or assets.** You need your own legally
 dumped copy of the game; the build turns *your* dump into the executable on
 your machine.
+
+## Features
+
+* Native Windows program with a Direct3D 11 renderer
+* Internal resolution up to 10x, anti-aliasing and texture filters for sharp
+  text and 2D graphics
+* Optional in-between frames for 60 or 120 FPS; the game logic keeps its
+  original speed
+* Both screens in one window, side by side, in two windows, or the touch
+  screen as a small overlay
+* Options menu inside the game (`Esc` or `F1`), configurable keys, XInput
+  gamepads, touch screen by mouse
+* Mods: replacement files and sandboxed Lua scripts
+
+## How it works
+
+The game's ARM11 code is translated ahead of time into C (`core/tools/recomp`),
+and a custom runtime (`core/runtime/`) provides the 3DS kernel, system services,
+the PICA200 GPU (software rasterizer and a Direct3D 11 renderer), DSP audio and
+input. Both live in the shared
+[3DS Recomp Core](https://github.com/Mujaca/3DS-Recomp-Core), which can be used
+for other 3DS games too. The
+[Azahar](https://github.com/azahar-emu/azahar) emulator served only as a
+reference for reading and comparing behaviour; none of its code is linked.
 
 ## Disclaimer
 This project was made almost entirely with AI (mainly DeepSeek V4.1-Flash and
@@ -29,13 +55,12 @@ to harass me for using it, I will block you.
 
 ## Status
 
-The game boots, plays its intro films, shows the title screen and menus, lets
-you start a new game or continue a save, and the first puzzle is playable with
-sound and saving. The 3D scenes run at a steady ~30 guest frames per second
-with the hardware renderer (the game's own limit), also at a higher internal
-resolution (`--scale 2`/`3`, including `--texture-filter xbrz`). This is a
-work-in-progress research project: expect bugs, slow scenes and occasional
-hangs. Progress and milestones are tracked in
+The game boots, plays its intro films, shows the title screen and menus, and
+lets you start a new game or continue a save. Story scenes, puzzles and the
+action scenes we tested run with sound and saving at the game's own 30 frames
+per second, also at a higher internal resolution. It has not been verified in a
+full playthrough yet: this is a work-in-progress research project, so expect
+bugs and occasional hangs. Progress and milestones are tracked in
 [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ## Using the builder
@@ -146,6 +171,27 @@ and sandboxed Lua scripts (memory access, input, mouse, function hooks).
 Mods are off by default; start with `--mods`. See the
 [Modding Guide](docs/MODDING_GUIDE.md); `mods-examples/` has an example
 mod that lets the magnifier in investigation mode follow the mouse.
+
+## FAQ
+
+**Is this an emulator?** No. The game's code is translated to C once and
+compiled to a normal Windows program. No 3DS emulator is needed or included.
+
+**Where do I get the game?** From your own cartridge. The project does not
+provide or link to ROMs. The dump must be a decrypted `.3ds` file.
+
+**Which version of the game works?** Only the European cartridge
+`CTR-P-AL6P`. The US, Japanese and other versions are not supported.
+
+**Does it run on Linux, macOS or the Steam Deck?** Only Windows 10/11 is
+supported and tested.
+
+**Can I use my save files?** The port keeps its own saves in `out/savedata`.
+Importing saves from a console or an emulator is not tested.
+
+**Does it work for other 3DS games?** Not this repository. Its recompiler
+and runtime are game-independent, but every new game needs work: see the
+[3DS Recomp Core](https://github.com/Mujaca/3DS-Recomp-Core).
 
 ## Repository layout
 
