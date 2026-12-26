@@ -26,8 +26,8 @@ python tools/frontier.py         # misst den natuerlichen Boot gegen Azahar
      `tools/azahar/src/core/hle/service/<dienst>/`, Kernel:
      `tools/azahar/src/core/hle/kernel/`.
 3. **An der Ursache beheben**, in dieser Rangfolge:
-   Recompiler-Semantik (`tools/recomp`) → Kernel/SVC (`runtime/kernel`) →
-   Dienst (`runtime/kernel/hle.c`) → GPU (`runtime/gpu`).
+   Recompiler-Semantik (`core/tools/recomp`) → Kernel/SVC (`core/runtime/kernel`) →
+   Dienst (`core/runtime/kernel/hle.c`) → GPU (`core/runtime/gpu`).
    Niemals Spielcode patchen oder Gastspeicher fälschen (AGENTS.md §2).
 4. **Messen**: `frontier.py` erneut. `services` darf nicht sinken.
    Wenn ein Workaround dadurch überflüssig wird: entfernen
@@ -55,4 +55,4 @@ bauen, messen. Fällt `services`, zeigt die neue Divergenz die echte Ursache.
   Timeouts nicht vorschnell Schlüsse ziehen.
 * Unbekannte Aufrufziele werden im generierten Code als No-op behandelt und in
   `out/missing_calls.txt` protokolliert. Echte Ziele darin als Seed in
-  `tools/recomp/seeds.txt` eintragen, nicht wegpatchen.
+  `seeds.txt` eintragen, nicht wegpatchen.

@@ -14,6 +14,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
+import corepath  # noqa: E402,F401  (macht das Paket recomp des Core importierbar)
+
 OUT = ROOT / "tools" / "out" / "selftest_tools"
 
 
@@ -259,15 +261,6 @@ def test_rendercmp():
     need(not (d / "cmp" / "sheet_ziel.png").exists(), "Kontaktbogen ohne Befund")
 
 
-def test_pica_regs():
-    p = subprocess.run(
-        [sys.executable, str(ROOT / "tools" / "test_pica_c.py")],
-        cwd=str(ROOT), capture_output=True, text=True, timeout=300)
-    need(p.returncode == 0, "test_pica_c Exit %d\n%s"
-         % (p.returncode, p.stdout[-1200:]))
-    need("ERGEBNIS: OK" in p.stdout, "PICA-Checks fehlgeschlagen")
-
-
 def test_imgc_decoder():
     p = subprocess.run(
         [sys.executable, str(ROOT / "tools" / "test_imgc_c.py")],
@@ -282,7 +275,7 @@ def test_modkit():
     Builder/Leser (Hash-Suche), ARC0 und XSCR-Textersetzung (kein Spielinhalt)."""
     import random
     import struct
-    import modkit
+    from modkit import modkit
     r = random.Random(3)
     samples = [b"", b"a", b"abcabcabcabc" * 50, bytes(r.randrange(8) for _ in range(999)),
                bytes(range(256)) * 4]
@@ -651,7 +644,6 @@ TESTS = [
     ("milestones Fixture", test_milestones),
     ("framecheck Platzhalter", test_framecheck),
     ("rendercmp SW/HW-Bildvergleich", test_rendercmp),
-    ("PICA-Registermap", test_pica_regs),
     ("IMGC ETC1/linear", test_imgc_decoder),
     ("modkit Level-5/RomFS/ARC0/XSCR", test_modkit),
     ("BLX-Zielmodus im Scan", test_call_mode),

@@ -1,3 +1,7 @@
 [submodule "tools/azahar"]
 	path = tools/azahar
 	url = https://github.com/azahar-emu/azahar.git
+[submodule "core"]
+	path = core
+	url = https://github.com/Mujaca/3DS-Recomp-Core.git
+	branch = main

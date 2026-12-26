@@ -30,6 +30,9 @@ jobs:
           submodules: false   # tools/azahar is reference only, not packaged
           fetch-depth: 1
 
+      - name: Fetch the core submodule (recompiler and runtime)
+        run: git submodule update --init --depth 1 core
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:

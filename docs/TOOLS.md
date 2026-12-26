@@ -1,16 +1,16 @@
 # Werkzeuge
 
-Alle Python-Tools liegen in `tools/`. Wegwerfskripte gehören nach `scratch/`
+Die Layton-Werkzeuge liegen in `tools/`. Recompiler, Runtime und deren
+Selbsttests liegen im Submodul `core/` (`git submodule update --init core`);
+`tools/corepath.py` macht sie fuer die Werkzeuge hier erreichbar. Wegwerfskripte gehören nach `scratch/`
 (nicht versioniert).
 
 ## Pipeline
 
 | Befehl | Zweck |
 |---|---|
-| `python tools/extract.py` | ExeFS aus der ROM → `out/exefs/`, RomFS-Listing |
-| `python tools/extract_romfs.py` | RomFS-Dateien → `out/romfs/` |
-| `python tools/romfs_image.py` | SelfNCCH-RomFS-Image → `out/romfs_image.bin` |
-| `python tools/build.py` | Patches → Recompiler → C → `out/port.exe` (`--no-gen`, `--pristine`) |
+| `python core/tools/prepare.py --game .` | Dump → `out/exefs/`, `out/segments.json`, `out/romfs/`, `out/romfs_image.bin` (ruft `build.py` beim ersten Mal selbst auf) |
+| `python tools/build.py` | Dump → Patches → Core (Recompiler → C → `out/port.exe`); uebersetzt nur Geaendertes (`--no-gen`, `--pristine`, `--prepare`, `--exe`) |
 | `python tools/frontier.py` | **Fortschrittsmetrik**: natürlicher Boot gegen Azahar-Referenz |
 | `python tools/check.py` | Gate vor jedem Commit (Tests + Build + Frontier) |
 | `python tools/scene.py <szene>` | Standard-Szene aus Fixture-Spielstand anfahren, Bild/Log/WAV/Profil nach `scratch/scene/<szene>/` (siehe unten) |
@@ -129,7 +129,7 @@ python tools/modkit.py make-testmod --control --mods scratch/mods/ctl  # Kontrol
   (`compress`) fuer alle Methoden, Huffman nur fuer kleine Alphabete
   (Selbsttests). `build_romfs`/`build_arc0` bauen synthetische Abbilder fuer
   die Selbsttests (`tools/selftest_tools.py` "modkit",
-  `tests/romfs_overlay_test.py`).
+  `core/tests/romfs_overlay_test.py`).
 * `--xscr` entpackt zusaetzlich die drei Abschnitte eines XSCR-Blocks
   (`.xs`); Abschnitt 2 enthaelt die Texte.
 * `make-testmod`: Rezept fuer den Test-Mod (erste Dialogzeile nach dem
@@ -163,12 +163,11 @@ python tools/builder.py build "<dump>.3ds" --game scratch/game [--keep-build]
   des ExeFS-`.code` = `CODE_SHA256` (der Dump, aus dem alle Adressen im
   Repo stammen). Meldungen englisch. Selbsttest mit synthetischen Koepfen:
   `tools/selftest_tools.py` ("Builder Dumppruefung").
-* Bau: dieselben Schritte wie im Repo (`extract.py`, `extract_romfs.py`,
-  `romfs_image.py`, `build.py`) mit `--rom`/`--out`/`--out-dir`/
-  `--build-dir`; Ergebnis im Repo-Layout `<game>/out/port.exe`,
+* Bau: `game.json` und `seeds.txt` in den Zielordner kopieren, dann
+  `tools/build.py --prepare --game <game> --rom <dump>` wie im Repo; Ergebnis im Repo-Layout `<game>/out/port.exe`,
   `out/exefs/`, `out/romfs/`, `out/romfs_image.bin`. port.exe findet die
-  Daten auch bei Start aus `out/` (runtime/main.c `data_root_fallback`,
-  docs/FRONTEND.md). Zwischenstaende (`gen_boot.c/.o`, zig-Cache ueber
+  Daten auch bei Start aus `out/` (core/runtime/main.c `data_root_fallback`,
+  docs/FRONTEND.md). Zwischenstaende (`gen_boot.c`, `gen/`, `obj/`, zig-Cache ueber
   `ZIG_GLOBAL_CACHE_DIR`/`ZIG_LOCAL_CACHE_DIR`) in `<game>/build`, nach
   Erfolg geloescht. Spielstaende, `port.ini`, Logs bleiben bei Neubau.
 * Ausgabe zeilenweise; `@step`, `@progress`, `@error`, `@done` sind das
@@ -214,12 +213,13 @@ Gate (`check.py`) laeuft dort nicht (braucht den Dump).
 Die Wheels sind versionsunabhaengig (`py3-none`, `cp37-abi3`); ein anderes
 Python 3 als Embeddable aendert nur die erste Zeile. keystone und Pillow
 braucht der Baupfad nicht (pyctr importiert Pillow nur optional).
-Paketinhalt aus dem Repo (`SRC_PATHS`): `LICENSE`, `tools/builder.py`,
-`build.py`, `extract.py`, `extract_romfs.py`, `romfs_image.py`,
-`nokeys.py`, `tools/recomp/`, `tools/workarounds/`, `runtime/`,
-`third_party/` (versionierte und neue, nicht ignorierte Dateien; Endungen
+Paketinhalt aus dem Repo (`SRC_PATHS`): `LICENSE`, `game.json`,
+`seeds.txt`, `tools/builder.py`, `build.py`, `corepath.py`,
+`tools/workarounds/`; aus dem Submodul (`CORE_PATHS`): `tools/build.py`,
+`prepare.py`, `tools/recomp/`, `runtime/`, `third_party/` (versionierte und neue, nicht ignorierte Dateien; Endungen
 von Spieldaten werden abgelehnt). Die `pythonXY._pth` des Pakets setzt den
-Suchpfad (`Lib\site-packages`, `..\src\tools`), denn eingebettetes Python
+Suchpfad (`Lib\site-packages`, `..\src\tools`,
+`..\src\core\tools`), denn eingebettetes Python
 ignoriert `PYTHONPATH` und den Skriptordner.
 
 `--standin` (nur Test ohne Downloads): baut die Embeddable-Struktur aus der
@@ -227,18 +227,18 @@ laufenden CPython-Installation (Stdlib als `pythonXY.zip`, DLLs, `._pth`)
 und kopiert die installierten Pakete per RECORD; Ergebnis
 `*-STANDIN.zip`, `BUILDINFO.txt` markiert es. Nicht veroeffentlichen.
 
-## Recompiler (`tools/recomp`)
+## Recompiler (`core/tools/recomp`)
 
 ```powershell
-$env:PYTHONPATH = "tools"
+$env:PYTHONPATH = "core/tools"
 python -m recomp.cli scan --in out/exefs/code_decomp.bin --prologues --json reports/recomp_stats_full.json
-python -m recomp.cli gen  --in out/exefs/code_decomp.bin --out build/gen_boot.c --prologues --seed-pointers --trace --seed-file tools/recomp/seeds.txt
-python tests/mvp_selftest.py      # Instruktionssemantik (keystone + zig cc)
-python tools/recomp_difftest.py   # Differenztest gegen Unicorn (ARM + Thumb-2)
-python tools/vfp_difftest.py      # Differenztest VFP/Float gegen Unicorn
+python -m recomp.cli gen  --in out/exefs/code_decomp.bin --out build/gen_boot.c --prologues --seed-pointers --trace --seed-file seeds.txt
+python core/tests/mvp_selftest.py      # Instruktionssemantik (keystone + zig cc)
+python core/tools/recomp_difftest.py   # Differenztest gegen Unicorn (ARM + Thumb-2)
+python core/tools/vfp_difftest.py      # Differenztest VFP/Float gegen Unicorn
 ```
 
-`tools/recomp_difftest.py`: erzeugt systematische und zufaellige
+`core/tools/recomp_difftest.py`: erzeugt systematische und zufaellige
 ARM-/Thumb-2-Folgen (Datenverarbeitung mit allen Shifts/S-Flags, adc/sbc/rsc,
 mul/mla/umull/smull/smlal, clz/rev/extend, ubfx/sbfx/bfi/bfc, Saettigung,
 Parallel-/Medienbefehle, ldr/str/ldrd/strd/ldm/stm mit allen Adressierungsarten,
@@ -277,11 +277,11 @@ ARMv7 eingefuehrt) und `setend` (in ARMv6 vorhanden, kommt im Spiel-Image
 nicht vor).
 
 ```powershell
-python tools/recomp_difftest.py --fast            # deterministisch, < 60 s
-python tools/recomp_difftest.py --seeds 20 --count 2000 --mode arm
-python tools/recomp_difftest.py --seed 7 --count 200
-python tools/recomp_difftest.py --mode arm --quick --filter sbc
-python tools/recomp_difftest.py --mode cf          # Kontrollfluss-Suite
+python core/tools/recomp_difftest.py --fast            # deterministisch, < 60 s
+python core/tools/recomp_difftest.py --seeds 20 --count 2000 --mode arm
+python core/tools/recomp_difftest.py --seed 7 --count 200
+python core/tools/recomp_difftest.py --mode arm --quick --filter sbc
+python core/tools/recomp_difftest.py --mode cf          # Kontrollfluss-Suite
 ```
 
 `--fast` ist der feste Regressionlauf (Seed 1, systematische Faelle beider
@@ -303,9 +303,9 @@ dem maximalen Byte-Offset 0xFF), alle IT-Masken,
 Verglichen werden r0-r14, NZCVQ/GE und der Daten-Digest.
 
 Neue Semantikfehler zuerst hier reproduzieren und dann als festen Fall in
-`tests/mvp_selftest.py` aufnehmen.
+`core/tests/mvp_selftest.py` aufnehmen.
 
-`tests/mvp_selftest.py` prueft ausserdem die Funktions-Hooks (Modding
+`core/tests/mvp_selftest.py` prueft ausserdem die Funktions-Hooks (Modding
 Stufe C, `hook_tests`): synthetischer Code (Aufrufer, Blattfunktion,
 rekursive Funktion) wird recompiliert; jede Funktion muss die Hook-Pruefung
 tragen, `arm_hook_enter` mit C-Rueckrufen (before aendert Argument, replace
@@ -314,9 +314,9 @@ ueberspringt den Rumpf samt Seiteneffekt, after je Rekursionsebene mit
 Lua (`lua_host.c` + `mod_hooks.c`, Mod-Skript in `out/selftest/hooks_mods`).
 Werkzeuge, die generierten Code linken (`self_trace.py`,
 `recomp_difftest.py`, `vfp_difftest.py`), brauchen dafuer
-`runtime/cpu/arm_hooks.c`.
+`core/runtime/cpu/arm_hooks.c`.
 
-`tools/vfp_difftest.py`: prueft die VFP-/Float-Semantik gegen Unicorn.
+`core/tools/vfp_difftest.py`: prueft die VFP-/Float-Semantik gegen Unicorn.
 Erzeugt Arithmetik (f32/f64: add/sub/mul/div, abs/neg/sqrt), die
 Multiply-Accumulate-Familie, alle VCVT-Richtungen inkl. Festkomma (`#fbits`),
 VCMP/VCMPE + `vmrs APSR_nzcv`, `vmov` zwischen Kern- und VFP-Registern sowie
@@ -326,8 +326,8 @@ Null; sowie IEEE-nearest, `+inf`/`-inf`, ohne FTZ/DN). Verglichen werden alle
 s32/s64-Register, Kernregister, SP, FPSCR.NZCV und der Speicher-Digest.
 
 ```powershell
-python tools/vfp_difftest.py --seed 7 --count 400
-python tools/vfp_difftest.py --filter vcvt --count 200
+python core/tools/vfp_difftest.py --seed 7 --count 400
+python core/tools/vfp_difftest.py --filter vcvt --count 200
 ```
 
 NaN-Weitergabe der VMLA-Familie ist architektonisch
@@ -336,7 +336,7 @@ implementierungsabhaengig; der Generator verwendet dort keine NaN-Eingaben
 
 Der generierte Code bindet die heißen Helfer (`arm_ld`/`arm_st`,
 `arm_cond`, `arm_mul`, `arm_shift_imm`/LSL, `arm_restore_sp`) als
-`static inline` aus `runtime/cpu/arm_cpu.h` ein; die langsamen Fallbacks
+`static inline` aus `core/runtime/cpu/arm_cpu.h` ein; die langsamen Fallbacks
 (`*_slow`) behalten Diagnose (ARM_MEMWATCH*) und Fehlzugriffsbehandlung.
 Häufige Datenverarbeitung ohne Shift (add/sub/mov/and/orr/bic/eor/cmp/cmn/
 tst/teq) emittiert `emit.py::dp_inline` direkt als C-Ausdruck statt als
@@ -345,12 +345,12 @@ tst/teq) emittiert `emit.py::dp_inline` direkt als C-Ausdruck statt als
 
 `tools/func_difftest.py`: **Funktions-Differenztest** auf echten
 Gastzustand. `dump` startet den Port mit `ARM_DUMP=0xADDR:datei`; der
-Diagnose-Hook in `runtime/cpu/arm_trace.c` schreibt beim ersten Erreichen
+Diagnose-Hook in `core/runtime/cpu/arm_trace.c` schreibt beim ersten Erreichen
 des Basisblocks Register, Flags und alle nichtleeren 4-KiB-Seiten des
 Gast-Speichers (Codebereich ausgenommen) nach `scratch/`. `diff` laedt den
 Schnappschuss in Unicorn, fuehrt dort die Originalbytes ab derselben
 Adresse aus und ruft im Port-Build dieselbe `fn_XXXX`-Funktion aus
-`build/gen_boot.o` mit identischem Zustand; danach werden Register, Flags
+`build/obj/gen_*.o` mit identischem Zustand; danach werden Register, Flags
 und Speicher verglichen. `--trace` vergleicht zusaetzlich die
 Blockeingaenge (PC + Register + Flags je Port-Block).
 
@@ -367,7 +367,7 @@ der Schnappschuss ist reine Diagnose (`ARM_DUMP`).
 `port.exe` mit `ARM_DUMP=0xADDR:datei` (Diagnose, nur lesend) und sichert
 Register, Flags und Gast-Speicher beim ersten Erreichen eines Basisblocks.
 `run` fuehrt die Originalbytes ab derselben Adresse in Unicorn aus (jede
-Instruktion gehookt) und ruft im Port-Build (`build/gen_boot.o`) dieselbe
+Instruktion gehookt) und ruft im Port-Build (`build/obj/gen_*.o`) dieselbe
 Funktion mit identischem Zustand auf; der Harness zeichnet jeden Basisblock
 mit r0-r15 und Flags auf. Beide Blockfolgen werden verglichen; bei der ersten
 Abweichung werden Block, Vorgaengerblock (disassembliert), Register/Flags und
@@ -391,7 +391,7 @@ Funktionseinstiege. Plan-Reihenfolge: selten/haupt (Hauptthread, `<= --rare`
 Laeufe), heiss/haupt, selten/neben, heiss/neben. Je Funktion wird per
 `ARM_DUMP` am Einstieg ein Schnappschuss genommen (der Port wird beendet,
 sobald die Datei stabil ist) und mit `func_difftest`-Technik blockgleich-
-schrittig gegen Unicorn verglichen (Port-Code aus `build/gen_boot.o`,
+schrittig gegen Unicorn verglichen (Port-Code aus `build/obj/gen_*.o`,
 Zeitlimit `--per-func`, Gesamtbudget `--budget`). Klassen: `gleich`,
 `unicorn-ende:svc|tls|mem` (kein Befund), `abweichung:block|ende`,
 `port-limit`, `snapshot-fehlend`. Ein Vorgaengerblock mit
@@ -413,7 +413,7 @@ Zusatz-Diagnose im Port: `ARM_DUMP_LIST=0xADDR,...` + `ARM_DUMP_DIR=<verz>`
 schreibt je Adresse hoechstens einen `ARMDMP01`-Schnappschuss nach
 `<verz>/dump_XXXXXXXX.bin` (ein Lauf, viele Einstiege; nur lesend).
 
-`tools/recomp/seeds.txt`: zusätzliche Funktionseinstiege (z. B. aus
+`seeds.txt`: zusätzliche Funktionseinstiege (z. B. aus
 `out/missing_calls.txt`).
 
 ## Workarounds (`tools/workarounds`) – siehe docs/WORKAROUNDS.md
@@ -421,8 +421,6 @@ schreibt je Adresse hoechstens einen `ARMDMP01`-Schnappschuss nach
 | Datei | Inhalt |
 |---|---|
 | `code_patches.json` + `apply.py` | Patches am Spielcode, prüft Originalbytes |
-| `block_hooks.json` | C-Zeilen, die der Recompiler an Blöcken/nach Aufrufen einfügt |
-| `gen_patches.py` | Textersetzungen in `build/gen_boot.c` (derzeit leer) |
 
 ## Analyse (`tools/g3ds.py <befehl>`)
 
@@ -444,17 +442,17 @@ Selbsttest: `python tools/selftest_tools.py`.
 
 | Befehl | Zweck |
 |---|---|
-| `python tests/hid_shmem_test.py` | HID-Shared-Memory-Layout (Offsets/Groessen/Takt) gegen Azahar `hid.h`, liest `runtime/platform/hid_ring.h` |
-| `python tests/hid_ring_test.py` | HID-Ring-Verhalten: Index-Umlauf (8/8/8/32), Tastenbits, Circle-Pad-Richtungsbits, `delta_additions`/`delta_removals`, Ereignis-Signalisierung, Touch ohne/mit Druck, Accelerometer-Ruhelage |
-| `python tests/framebuffer_test.py` | Bildausgabe/FrameBufferInfo mit synthetischen Puffern |
-| `python tests/y2r_test.py` | YUV→RGB-Konverter mit synthetischen Bildern |
-| `python tests/fs_archive_test.py` | fs-Archive (SaveData/Ext/Shared/System): Host-Layout, Result-Codes, Datei-/Verzeichnisoperationen, Directory-Eintraege |
-| `python tests/audio_test.py` | DSP-HLE-Dekodierung/Resampling (ADPCM inkl. s16-Verlauf, PCM8/16, lineare Interpolation mit Azahar-Rundung) |
-| `python tests/vs_test.py [n]` | Vertex-Shading je Draw (dedupliziert, auf den Raster-Pool verteilt, `p_vs_shade_draw`) bitgleich gegen den seriellen Pfad (`p_load_attrs` + `p_vs_process` je Position): zufaellige VS-Programme inkl. Flusskontrolle, Swizzles, Uniforms, Sonderwerte (0, inf, NaN, Denormale), u8/u16-Indizes, Rundungsmodus des Aufrufers |
-| `python tests/lua_host_test.py` | Lua-Mods (`runtime/modding/lua_host.c`, docs/MODDING.md Stufe B) mit synthetischen Skripten und falschem Gastspeicher: Sandbox (kein io/os/debug/package, require nur `scripts/` des Mods, keine Binaer-Chunks, feste Zufallssaat), `mem.*`/`input.*`/`host.*`/`guest.*`, Prioritaet bei `input.set`, Fehler-Isolation mit Traceback, Instruktionsbudget (auch gegen `pcall`/`xpcall`/Koroutinen), Funktions-Hooks (Stufe C) auf einer falschen Funktionstabelle (Adresspruefung, `regs`/`entry`, before/after/replace, Rueckgabewerte, Prioritaet, Fehler/Budget im Hook, Flags) |
-| `python tests/dsp_hle_test.py` | DSP-HLE-Frame-Verarbeitung: Regionenwahl ueber Frame-Counter (inkl. Wraparound), Dirty-Bits, Status-Rueckschreiben, `u32_dsp`, Sleep-Reply nach zwei Frames, DSP-RAM-Nullung bei Initialize |
+| `python core/tests/hid_shmem_test.py` | HID-Shared-Memory-Layout (Offsets/Groessen/Takt) gegen Azahar `hid.h`, liest `core/runtime/platform/hid_ring.h` |
+| `python core/tests/hid_ring_test.py` | HID-Ring-Verhalten: Index-Umlauf (8/8/8/32), Tastenbits, Circle-Pad-Richtungsbits, `delta_additions`/`delta_removals`, Ereignis-Signalisierung, Touch ohne/mit Druck, Accelerometer-Ruhelage |
+| `python core/tests/framebuffer_test.py` | Bildausgabe/FrameBufferInfo mit synthetischen Puffern |
+| `python core/tests/y2r_test.py` | YUV→RGB-Konverter mit synthetischen Bildern |
+| `python core/tests/fs_archive_test.py` | fs-Archive (SaveData/Ext/Shared/System): Host-Layout, Result-Codes, Datei-/Verzeichnisoperationen, Directory-Eintraege |
+| `python core/tests/audio_test.py` | DSP-HLE-Dekodierung/Resampling (ADPCM inkl. s16-Verlauf, PCM8/16, lineare Interpolation mit Azahar-Rundung) |
+| `python core/tests/vs_test.py [n]` | Vertex-Shading je Draw (dedupliziert, auf den Raster-Pool verteilt, `p_vs_shade_draw`) bitgleich gegen den seriellen Pfad (`p_load_attrs` + `p_vs_process` je Position): zufaellige VS-Programme inkl. Flusskontrolle, Swizzles, Uniforms, Sonderwerte (0, inf, NaN, Denormale), u8/u16-Indizes, Rundungsmodus des Aufrufers |
+| `python core/tests/lua_host_test.py` | Lua-Mods (`core/runtime/modding/lua_host.c`, docs/MODDING.md Stufe B) mit synthetischen Skripten und falschem Gastspeicher: Sandbox (kein io/os/debug/package, require nur `scripts/` des Mods, keine Binaer-Chunks, feste Zufallssaat), `mem.*`/`input.*`/`host.*`/`guest.*`, Prioritaet bei `input.set`, Fehler-Isolation mit Traceback, Instruktionsbudget (auch gegen `pcall`/`xpcall`/Koroutinen), Funktions-Hooks (Stufe C) auf einer falschen Funktionstabelle (Adresspruefung, `regs`/`entry`, before/after/replace, Rueckgabewerte, Prioritaet, Fehler/Budget im Hook, Flags) |
+| `python core/tests/dsp_hle_test.py` | DSP-HLE-Frame-Verarbeitung: Regionenwahl ueber Frame-Counter (inkl. Wraparound), Dirty-Bits, Status-Rueckschreiben, `u32_dsp`, Sleep-Reply nach zwei Frames, DSP-RAM-Nullung bei Initialize |
 
-Nicht im Gate: `python tests/lighting_test.py [n]` vergleicht das
+Nicht im Gate: `python core/tests/lighting_test.py [n]` vergleicht das
 Fragment-Lighting (`p_compute_fragments`) mit einer getreuen C-Uebertragung
 von Azahar `sw_lighting.cpp` fuer n zufaellige Registerzustaende (Standard
 4000, Toleranz 1 LSB), prueft die perspektivkorrekte Interpolation von
@@ -465,7 +463,7 @@ Diese Tests brauchen nur `zig cc` und laufen in Sekunden. Seit 2026-11-25
 laufen `dsp_hle_test`, `audio_test`, `y2r_test`, `framebuffer_test`,
 `fs_archive_test`, `frame_clock_test`, `sched_selftest`, `hid_ring_test`, seit
 2026-11-26 `lighting_test`, `vs_test`, `romfs_overlay_test` und `lua_host_test` sowie
-`tests/hw_test.py --warp` (D3D11-Renderer gegen Software-Pfad, WARP ohne
+`core/tests/hw_test.py --warp` (D3D11-Renderer gegen Software-Pfad, WARP ohne
 Grafikkarte) im Gate; vorher war ein HW-Commit mit roten Selbsttests
 durchgerutscht.
 
@@ -590,15 +588,15 @@ aendern (Locks), sind keine Recompiler-Fehler.
 
 `tools/xfsatool/` (Level-5-ARC0/XPCK; Fremdwerkzeug ohne Lizenzangabe, nur
 lokal, per `.gitignore` nicht im Repo), `tools/list_xpck.py`,
-`tools/scan_xpck.py`, `tools/scan_pvb.py`, `tools/fa_index.py`,
-`tools/imgc_check.py`, Test `tools/test_imgc_c.py`, PICA-Test `tools/test_pica_c.py`
+`tools/scan_xpck.py`, `tools/scan_pvb.py`, `core/tools/fa_index.py`,
+`tools/imgc_check.py`, Test `tools/test_imgc_c.py`, PICA-Test `core/tools/test_pica_c.py`
 (`--bench` misst zusaetzlich den Software-Rasterizer: 2000 texturierte
 Dreiecke auf 400x240, siehe `docs/GAME_NOTES.md`).
 
 ## Hardware-Renderer (D3D11, M9)
 
-`tests/hw_test.py` baut `tests/hw_selftest.c` mit dem Software-Rasterizer
-(`runtime/gpu/gpu.c`) und dem D3D11-Pfad (`runtime/gpu/hw_d3d11.c`) und
+`core/tests/hw_test.py` baut `core/tests/hw_selftest.c` mit dem Software-Rasterizer
+(`core/runtime/gpu/gpu.c`) und dem D3D11-Pfad (`core/runtime/gpu/hw_d3d11.c`) und
 rendert dieselben synthetischen PICA-Kommandolisten einmal je Pfad:
 konstante und vertexgefaerbte Dreiecke, Viewport, Scissor (Include),
 Tiefentest mit Tiefen-Rueckschreiben, RGBA8 und RGB565, Texturen/TEV,
@@ -619,8 +617,8 @@ DisplayTransfer (Formate, Mittelung, Flip, Textur ueber Ziel und Transfer)
 gegen den synchronen Ablauf, bitgleich und ohne Ruecklesen.
 
 ```powershell
-python tests/hw_test.py          # D3D11-Hardware, Fallback WARP
-python tests/hw_test.py --warp   # erzwingt WARP
+python core/tests/hw_test.py          # D3D11-Hardware, Fallback WARP
+python core/tests/hw_test.py --warp   # erzwingt WARP
 ```
 
 Seit M17 ist der Hardware-Pfad im Port Standard; `port.exe ...
@@ -629,7 +627,7 @@ bisher). Werkzeuge, die vom Renderer abhaengen, waehlen ihn ausdruecklich:
 `tools/frontier.py`, `tools/cosim.py`, `tools/func_difftest.py` starten
 mit `--renderer soft` (Ablaufvergleiche wie bisher), `tools/scene.py` mit
 `--renderer hw` (Option `--renderer soft`), die C-Selbsttests nutzen den
-Software-Pfad, `tests/hw_test.py` beide. Der Hardware-Pfad uebernimmt nur Rasterisierung und
+Software-Pfad, `core/tests/hw_test.py` beide. Der Hardware-Pfad uebernimmt nur Rasterisierung und
 Fragment-Pipeline (Vertex-/Geometry-Shader bleiben CPU; der VS rechnet je
 Draw jeden Index nur einmal und verteilt grosse Draws auf den Raster-Pool); nicht unterstuetzte
 Zustaende (W-Buffer, prozedurale Textur, Cube-/Shadow-/Projection-Texturen)

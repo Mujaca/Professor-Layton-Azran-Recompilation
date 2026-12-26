@@ -1,5 +1,9 @@
 # Spätere Ausbaustufen
 
+> Seit 2026-12-26 liegen Recompiler, Runtime und deren Tests im Submodul
+> `core/`. Aeltere Pfade in diesem Dokument (`runtime/`, `tools/recomp/`,
+> `tests/`, `third_party/`) sind relativ zu `core/` zu lesen.
+
 Hier stehen festgehaltene Vorhaben, die **noch nicht** dran sind. Ziele und
 Meilensteine selbst stehen in `docs/ROADMAP.md` und werden nur vom Menschen
 geändert. Ein Eintrag hier ist kein Arbeitsauftrag, sondern eine Erinnerung

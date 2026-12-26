@@ -2,8 +2,8 @@
 
 A native Windows port of *Professor Layton and the Azran Legacy* (Nintendo 3DS,
 EUR release) built by **static recompilation** – no emulator at runtime.
-The game's ARM11 code is translated ahead of time into C (`tools/recomp`), and
-a custom runtime (`runtime/`) provides the 3DS kernel, system services, the
+The game's ARM11 code is translated ahead of time into C (`core/tools/recomp`), and
+a custom runtime (`core/runtime/`) provides the 3DS kernel, system services, the
 PICA200 GPU (software rasterizer and a Direct3D 11 renderer), DSP audio and
 input. The [Azahar](https://github.com/azahar-emu/azahar) emulator served only
 as a reference for reading and comparing behaviour; none of its code is linked.
@@ -85,24 +85,29 @@ package the same way and attaches it to a new release.
 
 ## Building from source
 
-1. Place your dump in the repository root under exactly this name:
+1. Get the shared core (recompiler and runtime), a git submodule:
+
+   ```powershell
+   git submodule update --init core
+   ```
+
+2. Place your dump in the repository root under exactly this name:
    `Professor Layton and the Azran Legacy (Europe).3ds`
-2. Install the Python dependencies (the C compiler comes with `ziglang`):
+3. Install the Python dependencies (the C compiler comes with `ziglang`):
 
    ```powershell
-   pip install pyctr capstone keystone-engine ziglang pillow
+   pip install pyctr capstone keystone-engine unicorn ziglang numpy pillow
    ```
 
-3. Extract the game data and build:
+4. Extract the game data and build:
 
    ```powershell
-   python tools/extract.py          # ExeFS + RomFS inventory
-   python tools/extract_romfs.py    # RomFS files -> out/romfs
-   python tools/romfs_image.py      # RomFS image -> out/romfs_image.bin
-   python tools/build.py            # recompile + compile -> out/port.exe (first run takes a few minutes)
+   python tools/build.py            # extract the dump, recompile + compile -> out/port.exe
    ```
 
-4. Run:
+   The first run takes a few minutes; later runs only compile what changed.
+
+5. Run:
 
    ```powershell
    .\out\port.exe
@@ -111,11 +116,13 @@ package the same way and attaches it to a new release.
    (Double-clicking `out\port.exe` works too: it finds its data in the
    parent folder.)
 
-   The Direct3D 11 renderer is the default. `--scale 2` (or `3`, `4`)
-   renders at a higher internal resolution; with it, `--texture-filter
-   xbrz` (or `linear`) smooths text and 2D graphics that would otherwise
-   show up as blocky pixels (display only, default `none`; also
-   `[display] texture_filter` in `out/port.ini`). `--split-screens` opens
+   The Direct3D 11 renderer is the default. `Esc` or `F1` opens the
+   options menu inside the game. `--scale 2` (up to `10`) renders at a
+   higher internal resolution; with it, `--texture-filter` (`linear`,
+   `xbrz`, `sharp` or `net`) smooths text and 2D graphics that would
+   otherwise show up as blocky pixels, `--antialias 1` smooths the edges of
+   3D graphics and `--smooth 60` (or `120`) shows in-between frames. All of
+   this is display only and also in `[display]` in `out/port.ini`. `--split-screens` opens
    one window per screen, F11 toggles fullscreen. `--renderer soft` selects
    the software rasterizer (slower, but the reference implementation).
 
@@ -143,19 +150,15 @@ mod that lets the magnifier in investigation mode follow the mouse.
 ## Repository layout
 
 ```
-tools/recomp/      ARM11 -> C recompiler (game-agnostic)
+core/              shared core (git submodule 3DS-Recomp-Core):
+                   recompiler, runtime, Lua and their self-tests
+game.json          product code, title and console name for the core
+seeds.txt          function addresses the scanner does not find
 tools/workarounds/ game-specific deviations (debt list, currently empty)
 tools/starter/     LaytonBuilder.exe (builder package starter, Win32 C)
 tools/g3ds/        analysis tools (trace diff, guest refs, ...)
-runtime/cpu/       CPU state, instruction semantics
-runtime/kernel/    SVCs, threads, IPC, 3DS services
-runtime/gpu/       PICA200 (software rasterizer, D3D11 renderer), texture decoders
-runtime/audio/     DSP emulation (HLE), audio output
-runtime/platform/  Win32 window, input
-runtime/modding/   mod Lua host and function hooks
 mods-examples/     example mods (Lua, no game content)
-third_party/       vendored Lua 5.4 sources (MIT)
-tests/             recompiler, GPU, audio and runtime self-tests
+tests/             texture decoder test (IMGC)
 docs/              roadmap, reference notes, tool docs (mostly German)
 ```
 

@@ -1,13 +1,14 @@
 """Gate vor jedem Commit.
 
-  python tools/check.py            # Tests + Build (Runtime) + Frontier
-  python tools/check.py --full     # inkl. kompletter Neugenerierung des C-Codes
+  python tools/check.py            # Core-Tests + Build (nur Geaendertes) + Frontier
+  python tools/check.py --full     # build/ vorher leeren, alles neu erzeugen und uebersetzen
   python tools/check.py --quick    # nur Tests, kein Build/Lauf
 
 Frontier darf nicht unter den letzten Eintrag in docs/ROADMAP.md fallen.
 """
 import argparse
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -37,22 +38,17 @@ def main():
                     help="Mindestwert statt letzter ROADMAP-Zeile (nur fuer bewusst erlaubte Rueckschritte)")
     a = ap.parse_args()
     py = sys.executable
-    step("Recompiler-Semantik", [py, "tests/mvp_selftest.py"])
+    # Recompiler- und Runtime-Selbsttests liegen im Core (HW-Test auf WARP).
+    step("Core-Selbsttests", [py, "core/tools/check.py"])
     step("IMGC-Dekoder", [py, "tools/test_imgc_c.py"])
-    step("PICA-Registermap", [py, "tools/test_pica_c.py"])
     if a.quick:
         print("OK (quick)")
         return
-    step("Build", [py, "tools/build.py"] + ([] if a.full else ["--no-gen"]))
+    # Der Core uebersetzt nur Geaendertes; --full erzwingt alles.
+    if a.full:
+        shutil.rmtree(ROOT / "build", ignore_errors=True)
+    step("Build", [py, "tools/build.py"])
     step("Tool-Selbsttest", [py, "tools/selftest_tools.py"])
-    # Runtime-Selbsttests (C): frueher nicht im Gate -> ein HW-Renderer-Commit
-    # mit 16 roten hw_test-Faellen wurde angenommen (2026-11-25). Der
-    # HW-Test laeuft auf WARP, damit er ohne Grafikkarte reproduzierbar ist.
-    for t in ["dsp_hle_test", "audio_test", "y2r_test", "framebuffer_test",
-              "fs_archive_test", "frame_clock_test", "sched_selftest", "hid_ring_test",
-              "lighting_test", "vs_test", "romfs_overlay_test", "lua_host_test"]:
-        step("Runtime-Selbsttest " + t, [py, "tests/%s.py" % t], timeout=300)
-    step("HW-Renderer-Selbsttest (WARP)", [py, "tests/hw_test.py", "--warp"], timeout=600)
     need = roadmap_services() if a.min_services is None else a.min_services
     step("Frontier >= %d Dienste" % need, [py, "tools/frontier.py", "--min-services", str(need)])
     print("OK")

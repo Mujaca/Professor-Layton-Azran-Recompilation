@@ -12,7 +12,7 @@ Der Sweep verbindet drei vorhandene Bausteine:
    kommen zusätzlich nach vorne (Initialisierungspfade).
 3. Pro Funktion wird ein ``ARM_DUMP``-Schnappschuss am Funktions-Einstieg
    genommen (Diagnose, nur lesend) und blockgleichschrittig mit den
-   Originalbytes in Unicorn verglichen (Port-Code aus ``build/gen_boot.o``).
+   Originalbytes in Unicorn verglichen (Port-Code aus ``build/obj/gen_*.o``).
 
 Ergebnisklassen:
 

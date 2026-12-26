@@ -1,5 +1,9 @@
 # Host-Frontend (Fenster, Takt, Eingabe)
 
+> Seit 2026-12-26 liegen Recompiler, Runtime und deren Tests im Submodul
+> `core/`. Aeltere Pfade in diesem Dokument (`runtime/`, `tools/recomp/`,
+> `tests/`, `third_party/`) sind relativ zu `core/` zu lesen.
+
 Alles hier betrifft nur den Host. Der Gastzustand wird ausschliesslich ueber
 die echten HID-Eingaben beeinflusst; Takt, Fenster und Titelzeile lesen nur.
 
@@ -95,6 +99,22 @@ und die Fenstergeometrie (Sollwerte mit `Fraction` nachgerechnet).
   Lesethreads kurz abgewartet (kein Pollen: synchrone Pipe-Handles
   serialisieren I/O, ein `PeekNamedPipe` wartete auf das blockierende
   `ReadFile`). Reine Host-Ausgabe, kein Gastzustand.
+
+## Optionsmenue und Anzeige-Optionen (Core)
+
+`Esc` oder `F1` oeffnet im Spiel das Optionsmenue
+(`core/runtime/platform/options_menu.c`); es schreibt nach `port.ini`.
+Fuer die Anzeige, jeweils in `[display]` und als Startoption:
+
+| Schluessel | Option | Werte |
+|---|---|---|
+| `scale` | `--scale N` | 1..10, interne Aufloesung |
+| `texture_filter` | `--texture-filter F` | `none`, `linear`, `xbrz`, `sharp`, `net` (ab `scale` 2) |
+| `antialias` | `--antialias 0/1` | Kanten der 3D-Grafik glaetten (ab `scale` 2) |
+| `smooth` | `--smooth N` | 0, 60, 120: berechnete Zwischenbilder (ab `scale` 2) |
+| `layout` | `--split-screens` | `single`, `side`, `large`, `pip`, `split` |
+
+Alles davon ist reine Anzeige; das Spiel sieht weiter das native Bild.
 
 ## Tastenbelegung: `port.ini` neben `port.exe`
 

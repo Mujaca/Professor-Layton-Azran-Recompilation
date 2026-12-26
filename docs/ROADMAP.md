@@ -389,3 +389,4 @@ Ab M4 sind Bildvergleiche zulässig, vorher nicht.
 | 2026-11-27 | texture-filter | 10/10 | None | 0 |
 | 2026-11-27 | boss-service | 10/10 | None | 0 |
 | 2026-12-02 | cpu-perf | 10/10 | None | 0 |
+| 2026-12-26 | core-submodule | 10/10 | None | 0 |

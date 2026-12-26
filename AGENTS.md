@@ -1,8 +1,9 @@
 # AGENTS.md – Regeln für Agenten in diesem Repo
 
 Projekt: *Professor Layton and the Azran Legacy* (3DS, EUR) als **rein statische
-Recompilation** nativ auf dem PC. Eigener Recompiler (`tools/recomp`), eigene
-Runtime (`runtime/`). Kein Emulator im Produkt.
+Recompilation** nativ auf dem PC. Recompiler (`core/tools/recomp`) und Runtime
+(`core/runtime`) sind unser gemeinsamer Core, eingebunden als Git-Submodul
+`core/` (<https://github.com/Mujaca/3DS-Recomp-Core>). Kein Emulator im Produkt.
 
 Lies vor jeder Arbeit: dieses Dokument, `docs/ROADMAP.md` (Ziel + aktueller
 Meilenstein), `docs/WORKAROUNDS.md` (bekannte Schulden). Fakten zu 3DS-Interna
@@ -28,11 +29,12 @@ stehen in `docs/REFERENCE.md`.
 3. **Spielcode patchen**, um einen Fehler der Runtime zu verdecken. Ein Fehler
    im Gast ist fast immer ein Fehler in Recompiler, Kernel oder Service.
    Ursache dort beheben.
-4. **Adressspezifischer Code** in `tools/recomp/` oder in generischen
-   Runtime-Teilen (`runtime/cpu`, `runtime/kernel`, `runtime/gpu`).
+4. **Adressspezifischer Code** in `core/`. Der Core gilt fuer alle Spiele; was nur Layton
+   betrifft, gehoert in dieses Repo (`game.json`, `seeds.txt`, `port/*.c`).
 
 Ist ein Workaround kurzfristig unvermeidbar, darf er **nur** als Eintrag in
-`tools/workarounds/code_patches.json` bzw. `runtime/workarounds.c` entstehen,
+`tools/workarounds/code_patches.json` bzw. `port/*.c` (Schnittstelle
+`core/runtime/game_port.h`) entstehen,
 mit Begründung und einem Eintrag in `docs/WORKAROUNDS.md`. Ziel ist, dass
 diese Liste schrumpft, nicht wächst.
 
@@ -42,7 +44,11 @@ diese Liste schrumpft, nicht wächst.
   mit `tools/g3ds.py` (trace-diff, guest-refs, guest-watch, callgraph) belegen.
 * Azahar (`tools/azahar`, Submodul) ist **nur Referenz**: Quellcode lesen,
   Referenzspuren aufnehmen, vergleichen. Kein Azahar-Code wird gelinkt.
-  Übernommenes Wissen wird nativ in `runtime/` implementiert.
+  Übernommenes Wissen wird nativ in `core/runtime/` implementiert.
+* **Aenderungen am Core** werden im Core-Repo committet, nicht nur hier im
+  Submodul-Ordner; danach den Submodul-Stand in diesem Repo mitcommitten. Er
+  muss auf einen Commit zeigen, der im Core-Remote liegt. Der Core wird auch
+  von anderen Spielen benutzt: `python core/tools/check.py` muss gruen sein.
 * Wegwerfskripte gehören nach `scratch/` (in `.gitignore`), nicht nach
   `tools/`. Neue Tools in `tools/` nur, wenn sie dauerhaft gebraucht werden
   und in `docs/TOOLS.md` stehen.

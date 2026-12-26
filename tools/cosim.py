@@ -8,7 +8,7 @@ Referenzausfuehrung derselben Originalbytes in Unicorn:
    Basisblocks.
 2. ``run`` laedt den Schnappschuss, fuehrt die Originalbytes ab derselben
    Adresse in Unicorn aus (jede Instruktion gehookt) und ruft im Port-Build
-   (``<root>/build/gen_boot.o``) dieselbe Funktion mit identischem Zustand
+   (``<root>/build/obj/gen_*.o``) dieselbe Funktion mit identischem Zustand
    auf. Der Port zeichnet jeden betretenen Basisblock mit r0-r15 und Flags
    auf (Blocktrace des Test-Harness in `func_difftest.py`).
 3. Beide Blockfolgen werden im Gleichschritt verglichen. Bei der ersten

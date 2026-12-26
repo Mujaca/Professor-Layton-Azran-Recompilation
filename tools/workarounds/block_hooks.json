@@ -1,5 +1,0 @@
-{
- "_comment": "Spielspezifische C-Zeilen, die der Recompiler einfuegt. Technische Schuld (docs/WORKAROUNDS.md); Ziel: leere Listen. 'hooks' = am Anfang des Blocks, 'after_call' = direkt nach 'bl <addr>'.",
- "hooks": [],
- "after_call": []
-}

@@ -1,4 +1,4 @@
-/* Test-Harness: dekodiert eine IMGC00-Datei mit runtime/imgc.c.
+/* Test-Harness: dekodiert eine IMGC00-Datei mit core/runtime/gpu/imgc.c.
    Aufruf: imgc_dump <in.xi> <out.rgb>   -> stdout "W H" */
 #include <stdio.h>
 #include <stdlib.h>
