@@ -6,6 +6,7 @@
   "original": { "region": "Europe", "serial": "CTR-P-AL6P" },
   "project": "Professor Layton and the Azran Legacy - Static Recompilation",
   "status": "in-progress",
+  "started": "2026-11-16",
   "targets": ["Windows"],
   "toolchain": "3DS Recomp Core",
   "approach": "Static recompilation of the ARM11 code to C, own runtime with a Direct3D 11 renderer",
