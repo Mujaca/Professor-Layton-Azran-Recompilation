@@ -53,7 +53,8 @@ EUR_PRODUCT = "CTR-P-AL6P"
 GAME_PREFIX = "CTR-P-AL6"
 CODE_SHA256 = "d662bc3649ad7d6781b0fb9f93e5649e84211342a7a65e02770128c8bf07fad4"
 REGION_NAMES = {"E": "North American", "J": "Japanese", "K": "Korean",
-                "C": "Chinese", "W": "Taiwanese", "P": "European"}
+                "C": "Chinese", "W": "Taiwanese", "D": "German",
+                "F": "French", "I": "Italian", "S": "Spanish", "H": "Dutch"}
 NOCRYPTO = 0x04          # NCCH-Flag 7, Bit 2
 MIN_FREE = 3 << 30       # RomFS-Dateien + Abbild + Zwischenstaende (~2.3 GiB)
 MIN_FREE_REBUILD = 1 << 30   # Spieldaten sind schon entpackt
@@ -117,9 +118,10 @@ def check_dump(path, code_sha256=CODE_SHA256):
         if product != EUR_PRODUCT or program_id != EUR_PROGRAM_ID:
             if (product != EUR_PRODUCT and product.startswith(GAME_PREFIX)
                     and len(product) == len(EUR_PRODUCT)):
-                region = REGION_NAMES.get(product[-1], "non-European")
+                region = REGION_NAMES.get(product[-1], "other")
                 raise DumpError("wrong_region", "This is the %s release of the game "
-                                "(%s). Only the European release (%s) is supported."
+                                "(%s). Only the English European release (%s) "
+                                "is supported."
                                 % (region, product, EUR_PRODUCT))
             raise DumpError("wrong_game", "This is not Professor Layton and the Azran "
                             "Legacy (found product code '%s', title ID %016X; expected "

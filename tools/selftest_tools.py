@@ -562,6 +562,7 @@ def test_builder_dumpcheck():
     expect("cxi", bytes(ncch), "ncch")
     expect("usa", _fake_cci(product=b"CTR-P-AL6E", program_id=0x00040000000F2F00), "wrong_region")
     expect("jpn", _fake_cci(product=b"CTR-P-AL6J", program_id=0x0004000000000001), "wrong_region")
+    expect("ger", _fake_cci(product=b"CTR-P-AL6D", program_id=0x0004000000000002), "wrong_region")
     expect("anderes", _fake_cci(product=b"CTR-P-ABCD", program_id=0x0004000000001234), "wrong_game")
     expect("falsche_id", _fake_cci(program_id=0x0004000000001234), "wrong_game")
     expect("verschluesselt", _fake_cci(encrypted=True), "encrypted")

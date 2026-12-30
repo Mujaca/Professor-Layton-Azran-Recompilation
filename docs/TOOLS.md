@@ -157,7 +157,7 @@ python tools/builder.py build "<dump>.3ds" --game scratch/game [--keep-build]
 * Pruefung (`check_dump`, Reihenfolge so, dass die Meldung hilft): Datei
   vorhanden; NCSD-Kopf (sonst Hinweis CIA/CXI/kein Dump); Partition 0 ist
   NCCH; Produktcode/Programm-ID = `CTR-P-AL6P`/`00040000000F3000` (andere
-  `CTR-P-AL6x` = falsche Region, sonst falsches Spiel; beide Felder sind nie
+  `CTR-P-AL6x` = falsche Region oder Sprache, sonst falsches Spiel; beide Felder sind nie
   verschluesselt); Datei nicht abgeschnitten; entschluesselt (ExeFS beginnt
   mit `.code`, RomFS mit `IVFC` - unabhaengig vom NoCrypto-Flag); SHA-256
   des ExeFS-`.code` = `CODE_SHA256` (der Dump, aus dem alle Adressen im

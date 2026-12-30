@@ -71,8 +71,8 @@ Python, the Zig C compiler, the recompiler and runtime sources and their
 license texts) and installs or downloads nothing. It contains no game content.
 
 1. You need Windows 10/11 (x64) with a Direct3D 11 GPU, about 3 GB of free
-   disk space and a **decrypted** dump of the European cartridge
-   (`CTR-P-AL6P`, `.3ds`, e.g. made with GodMode9 on your own console).
+   disk space and a **decrypted** dump of the English European
+   cartridge (`CTR-P-AL6P`, `.3ds`, e.g. made with GodMode9 on your own console).
 2. Download `LaytonAzran-<version>-Windows-x64.zip` from the
    [Releases](https://github.com/Mujaca/Professor-Layton-Azran-Recompilation/releases)
    page, extract it to a folder you can write to and start
@@ -110,8 +110,8 @@ package the same way and attaches it to a new release.
 
 * Windows 10/11 (x64), a GPU with Direct3D 11
 * Python 3.10+
-* A **decrypted** dump of the EUR cartridge (`.3ds`, e.g. made with
-  GodMode9 on your own console)
+* A **decrypted** dump of the English EUR cartridge (`CTR-P-AL6P`,
+  `.3ds`, e.g. made with GodMode9 on your own console)
 
 ## Building from source
 
@@ -185,8 +185,14 @@ compiled to a normal Windows program. No 3DS emulator is needed or included.
 **Where do I get the game?** From your own cartridge. The project does not
 provide or link to ROMs. The dump must be a decrypted `.3ds` file.
 
-**Which version of the game works?** Only the European cartridge
+**Which version of the game works?** Only the English European cartridge
 `CTR-P-AL6P`. The US, Japanese and other versions are not supported.
+
+**Can I play in German, French, Italian, Spanish or Dutch?** Not yet. The supported
+cartridge contains only English text and voices; the other European languages
+were sold as separate cartridges, which the port does not support so far. The
+language setting in the options menu only changes the menu itself (English or
+German).
 
 **Does it run on Linux, macOS or the Steam Deck?** Only Windows 10/11 is
 supported and tested.

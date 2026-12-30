@@ -7,7 +7,7 @@
     {
       "id": "game",
       "role": "game",
-      "label": "Your decrypted cartridge dump (.3ds) of the European release, CTR-P-AL6P",
+      "label": "Your decrypted cartridge dump (.3ds) of the English European release, CTR-P-AL6P",
       "help": "Dump your own cartridge with GodMode9, then use \"Decrypt file\" on the .3ds. Other regions and .cia files don't work.",
       "formats": [{ "type": "file", "extensions": ["3ds", "cci"] }],
       "check": { "ids": ["00040000000F3000"] }
@@ -123,19 +123,6 @@
       "id": "volume", "label": "Volume", "group": "Game",
       "slider": { "key": "sound/volume", "min": 0, "max": 100, "step": 10, "format": "%.0f" },
       "defaults": { "sound/volume": "100" }
-    },
-    {
-      "id": "language", "label": "Language", "group": "Game",
-      "help": "Automatic uses the language of Windows.",
-      "choices": [
-        { "label": "Automatic", "set": { "system/language": "auto" } },
-        { "label": "English", "set": { "system/language": "en" } },
-        { "label": "Deutsch", "set": { "system/language": "de" } },
-        { "label": "Français", "set": { "system/language": "fr" } },
-        { "label": "Italiano", "set": { "system/language": "it" } },
-        { "label": "Español", "set": { "system/language": "es" } }
-      ],
-      "defaults": { "system/language": "auto" }
     },
     {
       "id": "mods", "label": "Mods", "group": "Game",

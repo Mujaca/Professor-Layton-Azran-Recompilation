@@ -437,7 +437,7 @@ static LRESULT CALLBACK wndproc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
         g_font = CreateFontIndirectW(&ncm.lfMessageFont);
         mk(L"STATIC", L"Select your decrypted dump (.3ds) of Professor Layton and the Azran "
-                      L"Legacy (European release) - or drop it onto this window. The builder "
+                      L"Legacy (English European release) - or drop it onto this window. The builder "
                       L"checks it and builds the game into the 'game' folder. Your dump is "
                       L"only read, never copied or changed.", 0, 200);
         g_btn_choose = mk(L"BUTTON", L"Choose dump...", BS_PUSHBUTTON, ID_CHOOSE);
