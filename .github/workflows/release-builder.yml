@@ -1,4 +1,4 @@
-# Builds the end-user builder package (LaytonBuilder-*.zip, work package 6)
+# Builds the end-user builder package (LaytonAzran-*-Windows-x64.zip, work package 6)
 # and attaches it to a GitHub release.
 #
 # Trigger: pushing a tag like v0.1.0 (git tag v0.1.0 && git push origin v0.1.0),
@@ -45,7 +45,7 @@ jobs:
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LaytonBuilder
+          name: LaytonAzran
           path: dist/*.zip
           if-no-files-found: error
 
@@ -61,10 +61,10 @@ jobs:
           Builder package for the static recompilation of Professor Layton and the Azran Legacy (EUR).
 
           It contains **no game data**. You need your own decrypted dump of the EUR cartridge (.3ds).
-          Extract the ZIP, start ``LaytonBuilder.exe`` and pick your dump; see "Using the builder" in the README.
+          Extract the ZIP, start ``LaytonAzran.exe`` and pick your dump; see "Installing and playing" in the README.
 
           SHA-256 of ``$($zip.Name)``: ``$hash``
 
-          ``LaytonBuilder.exe`` is not signed; Windows SmartScreen may warn on first start.
+          ``LaytonAzran.exe`` is not signed; Windows SmartScreen may warn on first start.
           "@
           gh release create "$env:GITHUB_REF_NAME" $zip.FullName --title "$env:GITHUB_REF_NAME" --notes $notes

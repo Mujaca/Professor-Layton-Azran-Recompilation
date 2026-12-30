@@ -1,0 +1,150 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Professor Layton and the Azran Legacy",
+  "repo": "Mujaca/Professor-Layton-Azran-Recompilation",
+  "inputs": [
+    {
+      "id": "game",
+      "role": "game",
+      "label": "Your decrypted cartridge dump (.3ds) of the European release, CTR-P-AL6P",
+      "help": "Dump your own cartridge with GodMode9, then use \"Decrypt file\" on the .3ds. Other regions and .cia files don't work.",
+      "formats": [{ "type": "file", "extensions": ["3ds", "cci"] }],
+      "check": { "ids": ["00040000000F3000"] }
+    }
+  ],
+  "prepare": {
+    "program": ["LaytonAzran.exe"],
+    "args": ["--prepare", "--game={input:game}", "--out", "{data}/game"],
+    "label": "Building the game from your dump (a few minutes)",
+    "done": ["{data}/game/built.txt", "{data}/game/out/port.exe"],
+    "keeps_copy": true
+  },
+  "start": {
+    "program": ["LaytonAzran.exe"],
+    "args": ["--play", "--out", "{data}/game"],
+    "opens": "game"
+  },
+  "saves": ["{data}/game/out/savedata", "{data}/game/out/port.ini"],
+  "folders": {
+    "game": [{ "path": "{data}/game" }],
+    "logs": [{ "path": "{data}/game/out/logs" }],
+    "mods": [{ "path": "{data}/game/mods" }]
+  },
+  "actions": [
+    { "id": "mods", "label": "Open Mods Folder", "open": "mods", "help": "One folder per mod. Turn Mods on in the settings to load them." }
+  ],
+  "exit_codes": {
+    "20": "The game hasn't been built yet. Run the setup again on the game's page."
+  },
+  "system": {
+    "windows": { "version": "10", "graphics": { "d3d11": "11_0" } },
+    "minimum": { "os": "Windows 10 (64-bit)", "gpu": "Direct3D 11 graphics card", "storage": "3 GB" }
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [{ "path": "{data}/game/out/port.ini" }],
+      "ensure": { "display/texture_filter": "sharp" }
+    }
+  ],
+  "settings": [
+    {
+      "id": "fullscreen", "label": "Fullscreen", "group": "Display",
+      "help": "F11 switches at any time while you play.",
+      "choices": [
+        { "label": "Off", "set": { "display/fullscreen": "0" } },
+        { "label": "On", "set": { "display/fullscreen": "1" } }
+      ],
+      "defaults": { "display/fullscreen": "0" }
+    },
+    {
+      "id": "layout", "label": "Screen Layout", "group": "Display",
+      "help": "Where the two screens of the 3DS are placed.",
+      "choices": [
+        { "label": "Stacked", "set": { "display/layout": "single" } },
+        { "label": "Side by side", "set": { "display/layout": "side" } },
+        { "label": "Large top screen", "set": { "display/layout": "large" } },
+        { "label": "Touch overlay", "set": { "display/layout": "pip" } },
+        { "label": "Two windows", "set": { "display/layout": "split" } }
+      ],
+      "defaults": { "display/layout": "single" }
+    },
+    {
+      "id": "resolution", "label": "Resolution", "group": "Graphics",
+      "help": "What the game draws at. 1x is the 3DS's own. Higher is sharper and needs a faster graphics card.",
+      "choices": [
+        { "label": "1x (400 x 240)", "set": { "display/scale": "1" } },
+        { "label": "2x (800 x 480)", "set": { "display/scale": "2" } },
+        { "label": "3x (1200 x 720)", "set": { "display/scale": "3" } },
+        { "label": "4x (1600 x 960)", "set": { "display/scale": "4" } },
+        { "label": "5x (2000 x 1200)", "set": { "display/scale": "5" } },
+        { "label": "6x (2400 x 1440)", "set": { "display/scale": "6" } },
+        { "label": "7x (2800 x 1680)", "set": { "display/scale": "7" } },
+        { "label": "8x (3200 x 1920)", "set": { "display/scale": "8" } },
+        { "label": "9x (3600 x 2160)", "set": { "display/scale": "9" } },
+        { "label": "10x (4000 x 2400)", "set": { "display/scale": "10" } }
+      ],
+      "defaults": { "display/scale": "1" }
+    },
+    {
+      "id": "texture_filter", "label": "Texture Filter", "group": "Graphics",
+      "help": "How text and pictures are enlarged, from 2x resolution up. Redrawn gives the crispest text.",
+      "choices": [
+        { "label": "Sharp", "set": { "display/texture_filter": "sharp" } },
+        { "label": "Redrawn", "set": { "display/texture_filter": "net" } },
+        { "label": "xBRZ", "set": { "display/texture_filter": "xbrz" } },
+        { "label": "Linear", "set": { "display/texture_filter": "linear" } },
+        { "label": "Off", "set": { "display/texture_filter": "none" } }
+      ],
+      "defaults": { "display/texture_filter": "sharp" }
+    },
+    {
+      "id": "antialias", "label": "Anti-aliasing", "group": "Graphics",
+      "help": "Smooths the edges of 3D graphics, from 2x resolution up.",
+      "choices": [
+        { "label": "On", "set": { "display/antialias": "1" } },
+        { "label": "Off", "set": { "display/antialias": "0" } }
+      ],
+      "defaults": { "display/antialias": "1" }
+    },
+    {
+      "id": "smooth", "label": "Smooth Motion", "group": "Graphics",
+      "help": "Adds in-between frames to the game's own 30 FPS, from 2x resolution up. Adds a little input delay.",
+      "choices": [
+        { "label": "Off", "set": { "display/smooth": "0" } },
+        { "label": "60 FPS", "set": { "display/smooth": "60" } },
+        { "label": "120 FPS", "set": { "display/smooth": "120" } }
+      ],
+      "defaults": { "display/smooth": "0" }
+    },
+    {
+      "id": "volume", "label": "Volume", "group": "Game",
+      "slider": { "key": "sound/volume", "min": 0, "max": 100, "step": 10, "format": "%.0f" },
+      "defaults": { "sound/volume": "100" }
+    },
+    {
+      "id": "language", "label": "Language", "group": "Game",
+      "help": "Automatic uses the language of Windows.",
+      "choices": [
+        { "label": "Automatic", "set": { "system/language": "auto" } },
+        { "label": "English", "set": { "system/language": "en" } },
+        { "label": "Deutsch", "set": { "system/language": "de" } },
+        { "label": "Français", "set": { "system/language": "fr" } },
+        { "label": "Italiano", "set": { "system/language": "it" } },
+        { "label": "Español", "set": { "system/language": "es" } }
+      ],
+      "defaults": { "system/language": "auto" }
+    },
+    {
+      "id": "mods", "label": "Mods", "group": "Game",
+      "help": "Loads the mods in the mods folder.",
+      "choices": [
+        { "label": "Off", "set": { "mods/enabled": "0" } },
+        { "label": "On", "set": { "mods/enabled": "1" } }
+      ],
+      "defaults": { "mods/enabled": "0" }
+    }
+  ]
+}

@@ -11,9 +11,10 @@ liegen; ihre SHA-256 werden geprueft (Eintrag sha256 = None: noch nicht
 festgelegt -> Abbruch, ausser --allow-unpinned, das die gemessenen Werte
 zum Eintragen ausgibt).
 
-Paketinhalt (ZIP-Wurzel LaytonBuilder-<version>/):
-  LaytonBuilder.exe        Starter (tools/starter/starter.c, mit dem
+Paketinhalt (ZIP-Wurzel LaytonAzran-<version>-Windows-x64/):
+  LaytonAzran.exe          Starter (tools/starter/starter.c, mit dem
                            gebuendelten zig gebaut)
+  recomplauncher.json      Einrichtung und Einstellungen fuer RecompLauncher
   README.txt               Anleitung fuer Nutzer (englisch)
   LICENSES/                Lizenztexte aller gebuendelten Teile + THIRD_PARTY.txt
   BUILDINFO.txt            Commit, Artefakte mit SHA-256
@@ -45,7 +46,7 @@ import time
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-NAME = "LaytonBuilder"
+NAME = "LaytonAzran"
 
 # --- Artefakte (Downloads, vom Menschen freizugeben) --------------------------
 # Wheels sind versionsunabhaengig (py3-none / cp37-abi3), passen also zu jeder
@@ -329,7 +330,7 @@ component keeps its own license; the full texts are in this folder.
   ziglang\\LICENSE. Zig ships libc/libc++ sources and headers with their own
   licenses (mingw-w64, musl, glibc, wasi-libc, LLVM libc++/libc++abi/
   libunwind ...), see ziglang\\licenses\\. https://ziglang.org
-  LaytonBuilder.exe itself is compiled with this Zig and links parts of the
+  LaytonAzran.exe itself is compiled with this Zig and links parts of the
   mingw-w64 runtime (see ziglang\\licenses\\ziglang\\lib\\libc\\mingw\\COPYING).
 * Lua 5.4.7 (compiled into port.exe) - MIT License; see Lua\\LICENSE.
   https://www.lua.org
@@ -338,8 +339,8 @@ No game content (code, graphics, sound, text) and no keys are included.
 The game is built on your computer from your own dump.
 """
 
-README = """Professor Layton and the Azran Legacy - native port: builder
-=============================================================
+README = """Professor Layton and the Azran Legacy - native PC port
+===================================================
 
 This package builds the native Windows port of "Professor Layton and the
 Azran Legacy" from YOUR OWN dump of the game. It contains no game content.
@@ -358,11 +359,11 @@ What you need
 How to build
 ------------
 1. Extract this ZIP to a folder you can write to (not "Program Files").
-2. Start LaytonBuilder.exe and click "Choose dump..." (or drop the .3ds
-   onto the window or onto LaytonBuilder.exe).
+2. Start LaytonAzran.exe and click "Choose dump..." (or drop the .3ds
+   onto the window or onto LaytonAzran.exe).
 3. The builder checks the dump (European release, decrypted, intact) and
    then builds the game. The first build takes several minutes.
-4. Click "Play", or use "Play Professor Layton" in the "game" folder
+4. Click "Play" (next time, start LaytonAzran.exe again), or use "Play Professor Layton" in the "game" folder
    (or start game\\out\\port.exe directly).
 
 Your dump is only read; it is never copied or changed. The "game" folder
@@ -370,8 +371,12 @@ contains the derived files (port.exe, extracted game data); do not share
 it. Save games are kept in game\\out\\savedata, settings in
 game\\out\\port.ini, logs in game\\out\\logs. Building again keeps them.
 
-Command line: LaytonBuilder.exe <dump.3ds> [--out <folder>] [--headless]
+Command line: LaytonAzran.exe <dump.3ds> [--out <folder>] [--headless]
 (--headless builds without a window; the log is in <folder>\\builder.log.)
+LaytonAzran.exe --play [--out <folder>] starts the built game directly.
+
+RecompLauncher (https://recomplauncher.com) can set up and start this
+package by itself; recomplauncher.json tells it how.
 
 Licenses
 --------
@@ -470,7 +475,7 @@ def main():
         raise SystemExit("FEHLER: Submodul core fehlt: git submodule update --init core")
     commit = git("rev-parse", "HEAD")
     dirty = bool(git("status", "--porcelain", "--", *SRC_PATHS,
-                     "tools/starter/", "tools/make_builder.py", "core"))
+                     "tools/starter/", "tools/make_builder.py", "recomplauncher.json", "core"))
     epoch = int(git("log", "-1", "--format=%ct"))
     version = git("rev-parse", "--short=10", "HEAD") + ("-dirty" if dirty else "")
     if dirty:
@@ -522,10 +527,17 @@ def main():
     write_pth(st, ver)
     nsrc = stage_sources(st)
     st.add_bytes("README.txt", README.replace("\n", "\r\n").encode())
+    # Aus HEAD wie die Quellen, sonst haengt das ZIP an core.autocrlf.
+    rl = "recomplauncher.json"
+    blob = head_blobs(ROOT, [rl], [rl]).get(rl)
+    if blob is None:
+        with open(os.path.join(ROOT, rl), "rb") as f:
+            blob = f.read()
+    st.add_bytes(rl, blob)
     stage_licenses(st, wheels, versions)
     with tempfile.TemporaryDirectory(prefix="mkbuilder-") as wd:
         build_starter(st, wd)
-    info = ["LaytonBuilder package", "commit: %s%s" % (commit, " (dirty)" if dirty else ""),
+    info = ["LaytonAzran package", "commit: %s%s" % (commit, " (dirty)" if dirty else ""),
             "core commit: %s" % git("rev-parse", "HEAD", cwd=core),
             "stand-in (NOT FOR RELEASE): %s" % ("yes" if a.standin else "no"),
             "python: %s" % versions["python"], "artefacts:"]
@@ -534,7 +546,7 @@ def main():
     st.add_bytes("BUILDINFO.txt", ("\r\n".join(info) + "\r\n").encode())
 
     os.makedirs(a.out, exist_ok=True)
-    top = "%s-%s" % (NAME, version)
+    top = "%s-%s-Windows-x64" % (NAME, version)
     zname = top + ("-STANDIN" if a.standin else "") + ".zip"
     zpath = os.path.join(a.out, zname)
     write_zip(st, zpath, top, epoch)

@@ -6,7 +6,7 @@ Play it in up to 10x resolution, with 60 or 120 FPS motion smoothing, mouse,
 keyboard or gamepad, and mods.
 
 **[Download the latest version](https://github.com/Mujaca/Professor-Layton-Azran-Recompilation/releases/latest)**
-· [How to install](#using-the-builder)
+· [How to install](#installing-and-playing)
 · [Modding guide](docs/MODDING_GUIDE.md)
 · [FAQ](#faq)
 
@@ -63,22 +63,22 @@ full playthrough yet: this is a work-in-progress research project, so expect
 bugs and occasional hangs. Progress and milestones are tracked in
 [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
-## Using the builder
+## Installing and playing
 
-The builder package (`LaytonBuilder-<version>.zip`) is the easiest way to
-build the port: it bundles everything needed (an embedded Python, the Zig C
-compiler, the recompiler and runtime sources and their license texts) and
-installs or downloads nothing. It contains no game content.
+The release package (`LaytonAzran-<version>-Windows-x64.zip`) is the easiest
+way to build and play the port: it bundles everything needed (an embedded
+Python, the Zig C compiler, the recompiler and runtime sources and their
+license texts) and installs or downloads nothing. It contains no game content.
 
 1. You need Windows 10/11 (x64) with a Direct3D 11 GPU, about 3 GB of free
    disk space and a **decrypted** dump of the European cartridge
    (`CTR-P-AL6P`, `.3ds`, e.g. made with GodMode9 on your own console).
-2. Download `LaytonBuilder-<version>.zip` from the
+2. Download `LaytonAzran-<version>-Windows-x64.zip` from the
    [Releases](https://github.com/Mujaca/Professor-Layton-Azran-Recompilation/releases)
    page, extract it to a folder you can write to and start
-   `LaytonBuilder.exe`.
+   `LaytonAzran.exe` (up to v0.4.0 it was called `LaytonBuilder.exe`).
 3. Click **Choose dump...** (or drop the `.3ds` onto the window or onto
-   `LaytonBuilder.exe`). The builder checks the dump first - it must be a
+   `LaytonAzran.exe`). The builder checks the dump first - it must be a
    full cartridge dump of the European release, decrypted and unmodified -
    and explains what is wrong otherwise (wrong region, encrypted dump, CIA
    file, other game, incomplete or modified dump).
@@ -90,8 +90,13 @@ installs or downloads nothing. It contains no game content.
 Your dump is only read, never copied or changed. Save games
 (`game\out\savedata`), `game\out\port.ini` and the logs
 (`game\out\logs`) are kept when you build again. Command line:
-`LaytonBuilder.exe <dump.3ds> [--out <folder>] [--headless]`; the build log
-is written to `<folder>\builder.log`.
+`LaytonAzran.exe <dump.3ds> [--out <folder>] [--headless]`; the build log
+is written to `<folder>\builder.log`. `LaytonAzran.exe --play` starts the
+built game directly.
+
+The package also contains a `recomplauncher.json`, so that
+[RecompLauncher](https://recomplauncher.com) can set up the game from your
+dump, change its settings and start it.
 
 Maintainers build the package with `python tools/make_builder.py` from the
 repository and a local cache of the bundled downloads (exact files, versions
@@ -201,7 +206,8 @@ core/              shared core (git submodule 3DS-Recomp-Core):
 game.json          product code, title and console name for the core
 seeds.txt          function addresses the scanner does not find
 tools/workarounds/ game-specific deviations (debt list, currently empty)
-tools/starter/     LaytonBuilder.exe (builder package starter, Win32 C)
+recomplauncher.json setup, settings and start for RecompLauncher
+tools/starter/     LaytonAzran.exe (release package starter, Win32 C)
 tools/g3ds/        analysis tools (trace diff, guest refs, ...)
 mods-examples/     example mods (Lua, no game content)
 tests/             texture decoder test (IMGC)

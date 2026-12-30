@@ -2,8 +2,9 @@
 
   python tools/builder.py check <dump.3ds>
   python tools/builder.py build <dump.3ds> --game <ordner> [--keep-build]
+  python tools/builder.py prepare [--rom <dump.3ds>] --game <ordner>
 
-Wird im Builder-Paket von LaytonBuilder.exe (tools/builder/starter.c) mit
+Wird im Builder-Paket von LaytonAzran.exe (tools/starter/starter.c) mit
 dem eingebetteten Python aufgerufen, funktioniert aber genauso im Repo.
 `build` legt unter <ordner> dasselbe Layout an wie das Repo
 (<ordner>/out/port.exe, out/exefs/, out/romfs/, out/romfs_image.bin), damit
@@ -12,6 +13,14 @@ core/runtime/main.c data_root_fallback). Zwischenstaende (gen_boot.c, Objektdate
 zig-Cache) liegen in <ordner>/build und werden nach Erfolg geloescht.
 
 Der Dump wird nur gelesen, nie kopiert oder veraendert.
+
+`prepare` ist der Einrichtungsschritt fuer RecompLauncher (recomplauncher.json,
+docs/TOOLS.md): baut nur, wenn sich etwas geaendert hat, und kommt nach dem
+ersten Mal ohne Dump aus (entpackte Daten bleiben in <ordner>/out). Zwei
+Marken in <ordner>: built.txt (Schluessel der fertigen port.exe) und
+out/extracted.txt (vollstaendig entpackter Dump); beide werden vor der Arbeit
+geloescht und erst danach geschrieben, ein Abbruch sieht also nie fertig aus.
+Ausgabe: `progress <0..1> <Text>`, `wrong-input game <Grund>`, Fehlertext zuletzt.
 
 Ausgabeprotokoll fuer den Starter (eine Zeile je Ereignis, UTF-8):
   @step <n>/<m> <Text>   neuer Schritt
@@ -29,6 +38,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 TOOLS = os.path.dirname(os.path.abspath(__file__))
@@ -46,6 +56,13 @@ REGION_NAMES = {"E": "North American", "J": "Japanese", "K": "Korean",
                 "C": "Chinese", "W": "Taiwanese", "P": "European"}
 NOCRYPTO = 0x04          # NCCH-Flag 7, Bit 2
 MIN_FREE = 3 << 30       # RomFS-Dateien + Abbild + Zwischenstaende (~2.3 GiB)
+MIN_FREE_REBUILD = 1 << 30   # Spieldaten sind schon entpackt
+# Alles, was port.exe bestimmt (relativ zur Paket-/Repo-Wurzel). Aendert sich
+# nichts davon, baut `prepare` nach einem Update nicht neu.
+BUILD_INPUTS = ["game.json", "seeds.txt", "tools/build.py", "tools/workarounds",
+                "core/tools/build.py", "core/tools/prepare.py", "core/tools/recomp",
+                "core/runtime", "core/third_party/lua"]
+GEN_SHARE = 0.33         # Anteil des Recompilers am dritten Schritt (gemessen)
 
 
 class DumpError(Exception):
@@ -150,19 +167,30 @@ STEPS = [  # (Titel, Gewicht in % der Gesamtzeit, grob gemessen)
 ]
 
 
+LAUNCHER = False         # Ausgabe im Format von RecompLauncher (Befehl prepare)
+
+
 class Progress:
     def __init__(self):
         self.base = 0
         self.idx = 0
 
+    def show(self, pct):
+        if LAUNCHER:
+            # Pruefen bleibt auf einer Zahl: erst zwei verschiedene gelten als Bau.
+            emit("progress %.2f %s" % (max(1, min(99, pct)) / 100, STEPS[self.idx][0]))
+        else:
+            emit("@progress %d" % pct)
+
     def step(self, i):
         self.idx = i
         self.base = sum(w for _, w in STEPS[:i])
-        emit("@step %d/%d %s" % (i + 1, len(STEPS), STEPS[i][0]))
-        emit("@progress %d" % self.base)
+        if not LAUNCHER:
+            emit("@step %d/%d %s" % (i + 1, len(STEPS), STEPS[i][0]))
+        self.show(self.base)
 
     def part(self, frac):
-        emit("@progress %d" % (self.base + int(STEPS[self.idx][1] * max(0.0, min(1.0, frac)))))
+        self.show(self.base + int(STEPS[self.idx][1] * max(0.0, min(1.0, frac))))
 
 
 def emit(line):
@@ -171,8 +199,91 @@ def emit(line):
 
 
 def fail(message, rc=2):
-    emit("@error " + message.replace("\n", " "))
+    emit(("" if LAUNCHER else "@error ") + message.replace("\n", " "))
     sys.exit(rc)
+
+
+def fail_dump(e):
+    """Falscher Dump: im Launcher zurueck zur Dateiauswahl, mit Grund."""
+    if LAUNCHER:
+        emit("wrong-input game " + e.message)
+        sys.exit(2)
+    fail(e.message)
+
+
+def build_key(root=os.path.dirname(TOOLS)):
+    """Pruefsumme ueber alles, woraus port.exe entsteht (ausser dem Dump)."""
+    h = hashlib.sha256()
+    for rel in BUILD_INPUTS:
+        top = os.path.join(root, *rel.split("/"))
+        files = [top] if os.path.isfile(top) else sorted(
+            os.path.join(d, n) for d, _, names in os.walk(top) for n in names
+            if "__pycache__" not in d)
+        for path in files:
+            with open(path, "rb") as f:
+                data = f.read()
+            h.update(("%s:%d:" % (os.path.relpath(path, root).replace("\\", "/"),
+                                  len(data))).encode("utf-8"))
+            h.update(data)
+    try:
+        import importlib.metadata as md
+        h.update(("ziglang %s" % md.version("ziglang")).encode("ascii"))
+    except ImportError:
+        pass
+    return h.hexdigest()
+
+
+def read_mark(path):
+    try:
+        with open(path, encoding="ascii") as f:
+            return f.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def write_mark(path, text):
+    with open(path, "w", encoding="ascii") as f:
+        f.write(text + "\n")
+
+
+def drop_mark(path):
+    if os.path.exists(path):
+        os.remove(path)
+
+
+def dump_id(rom):
+    st = os.stat(rom)
+    return "%d-%d" % (st.st_size, st.st_mtime_ns)
+
+
+def kept_data(out):
+    """Kennung des vollstaendig entpackten Dumps in <out>, sonst ''."""
+    code = os.path.join(out, "exefs", "code.bin")
+    need = [code, os.path.join(out, "segments.json"), os.path.join(out, "romfs_image.bin")]
+    if not all(os.path.isfile(p) for p in need) or not os.path.isdir(os.path.join(out, "romfs")):
+        return ""
+    with open(code, "rb") as f:
+        if hashlib.sha256(f.read()).hexdigest() != CODE_SHA256:
+            return ""
+    return read_mark(os.path.join(out, "extracted.txt"))
+
+
+def watch_objects(build, prog, stop):
+    """Fortschritt beim Kompilieren: fertige Objektdateien zaehlen."""
+    import corepath
+    core = corepath.core_module("build")
+    fixed = len(core.SOURCES) + len(core.LUA_SOURCES)
+    last = -1
+    while not stop.wait(2.0):
+        try:
+            total = fixed + sum(n.endswith(".c")
+                                for n in os.listdir(os.path.join(build, "gen")))
+            done = sum(n.endswith(".key") for n in os.listdir(os.path.join(build, "obj")))
+        except OSError:
+            continue
+        if done and done != last:
+            last = done
+            prog.part(GEN_SHARE + (0.98 - GEN_SHARE) * done / total)
 
 
 def run_step(cmd, env=None, on_line=None):
@@ -203,36 +314,57 @@ def cmd_check(a):
 
 
 def cmd_build(a):
+    global LAUNCHER
+    LAUNCHER = a.cmd == "prepare"
     t0 = time.time()
     prog = Progress()
     game = os.path.abspath(a.game)
     out = os.path.join(game, "out")
     build = os.path.join(game, "build")
-    rom = os.path.abspath(a.rom)
+    exe = os.path.join(out, "port.exe")
+    built, extracted = os.path.join(game, "built.txt"), os.path.join(out, "extracted.txt")
+    rom = os.path.abspath(a.rom) if a.rom else None
 
     prog.step(0)
-    try:
-        info = check_dump(rom)
-    except DumpError as e:
-        fail(e.message)
-    emit("dump OK: %s (%016X)" % (info["product"], info["program_id"]))
-    if os.path.normcase(os.path.dirname(rom)).startswith(os.path.normcase(out)):
-        fail("Please keep the dump outside the output folder.")
+    if rom:
+        try:
+            info = check_dump(rom)
+        except DumpError as e:
+            fail_dump(e)
+        emit("dump OK: %s (%016X)" % (info["product"], info["program_id"]))
+        if os.path.normcase(os.path.dirname(rom)).startswith(os.path.normcase(out)):
+            fail("Please keep the dump outside the output folder.")
+    key = build_key()
+    reuse = False                        # entpackte Spieldaten weiterverwenden
+    if LAUNCHER:
+        kept = kept_data(out)
+        reuse = bool(kept) and (rom is None or kept == dump_id(rom))
+        if reuse and os.path.isfile(exe) and read_mark(built) == key:
+            emit("progress 1 Already built")
+            return 0
+        if rom is None and not reuse:
+            fail("The extracted game data is missing or incomplete. Choose your dump "
+                 "(.3ds) again.")
     try:
         os.makedirs(out, exist_ok=True)
+        os.makedirs(os.path.join(game, "mods"), exist_ok=True)
     except OSError as e:
         fail("Cannot create the output folder %s (%s). Choose a folder you can "
              "write to." % (out, e.strerror))
-    free = shutil.disk_usage(game).free
-    if free < MIN_FREE:
+    free, want = shutil.disk_usage(game).free, MIN_FREE_REBUILD if reuse else MIN_FREE
+    if free < want:
         fail("Not enough disk space in %s: %.1f GB free, about %.1f GB needed."
-             % (game, free / 1e9, MIN_FREE / 1e9))
-    exe = os.path.join(out, "port.exe")
+             % (game, free / 1e9, want / 1e9))
     if os.path.exists(exe):
         try:
             open(exe, "ab").close()       # schlaegt fehl, solange port.exe laeuft
         except OSError:
             fail("port.exe is still running. Close the game and try again.")
+    drop_mark(built)
+    if not reuse:
+        drop_mark(extracted)
+    if not a.keep_build:                  # Reste eines abgebrochenen Baus
+        shutil.rmtree(build, ignore_errors=True)
 
     env = dict(os.environ, PYTHONIOENCODING="utf-8",
                ZIG_GLOBAL_CACHE_DIR=os.path.join(build, "zig-cache"),
@@ -241,16 +373,23 @@ def cmd_build(a):
     for name in ("game.json", "seeds.txt"):
         shutil.copyfile(os.path.join(os.path.dirname(TOOLS), name), os.path.join(game, name))
 
-    prog.step(1)
+    prog.step(2 if reuse else 1)
     t_build = time.time()
+    stop = threading.Event()
+    watcher = threading.Thread(target=watch_objects, args=(build, prog, stop), daemon=True)
 
     def build_line(line):
         if line.startswith("code_decomp.bin:"):      # entpackt, jetzt der Recompiler
-            prog.step(2)
-        elif line.startswith("geschrieben:") and "gen_boot.c" in line:
-            prog.part(0.5)
-    if not run_step([os.path.join(TOOLS, "build.py"), "--prepare", "--game", game,
-                     "--rom", rom], env, build_line):
+            if not reuse:
+                write_mark(extracted, dump_id(rom))
+                prog.step(2)
+            watcher.start()
+    ok = run_step([os.path.join(TOOLS, "build.py"), "--game", game]
+                  + ([] if reuse else ["--prepare", "--rom", rom]), env, build_line)
+    stop.set()
+    if watcher.is_alive():
+        watcher.join()
+    if not ok:
         fail("Building port.exe failed (see log).")
     if not os.path.isfile(exe):
         fail("Building port.exe failed: %s is missing." % exe)
@@ -259,9 +398,13 @@ def cmd_build(a):
     prog.step(3)
     if not a.keep_build:
         shutil.rmtree(build, ignore_errors=True)
-    emit("@progress 100")
+    write_mark(built, key)
     emit("finished in %.0f s" % (time.time() - t0))
-    emit("@done " + exe)
+    if LAUNCHER:
+        emit("progress 1 Done")
+    else:
+        emit("@progress 100")
+        emit("@done " + exe)
     return 0
 
 
@@ -280,6 +423,10 @@ def main(argv=None):
     b.add_argument("--game", required=True, help="Zielordner (enthaelt danach out/port.exe)")
     b.add_argument("--keep-build", action="store_true",
                    help="erzeugten Code und zig-Cache in <game>/build behalten")
+    p = sub.add_parser("prepare")
+    p.add_argument("--rom", help="Dump; darf fehlen, wenn die Spieldaten schon entpackt sind")
+    p.add_argument("--game", required=True)
+    p.set_defaults(keep_build=False)
     a = ap.parse_args(argv)
     return cmd_check(a) if a.cmd == "check" else cmd_build(a)
 

@@ -14,9 +14,9 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "FileDescription", "Professor Layton and the Azran Legacy - Port Builder"
-      VALUE "ProductName", "Layton port builder (GPL-3.0)"
-      VALUE "OriginalFilename", "LaytonBuilder.exe"
+      VALUE "FileDescription", "Professor Layton and the Azran Legacy - PC Port"
+      VALUE "ProductName", "Layton PC port (GPL-3.0)"
+      VALUE "OriginalFilename", "LaytonAzran.exe"
       VALUE "FileVersion", "1.0.0.0"
     END
   END

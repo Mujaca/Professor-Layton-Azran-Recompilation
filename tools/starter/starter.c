@@ -1,4 +1,4 @@
-/* LaytonBuilder.exe - Starter des Builder-Pakets (Arbeitspaket 6).
+/* LaytonAzran.exe - Starter des Builder-Pakets (Arbeitspaket 6).
  *
  * Kleines Win32-Programm: Nutzer waehlt seinen entschluesselten Dump
  * (Dateidialog, Drag & Drop auf Fenster oder exe, Kommandozeile), der Starter
@@ -7,18 +7,25 @@
  * tools/builder.py; hier nur Oberflaeche und Prozessstart.
  *
  * Paketlayout (tools/make_builder.py):
- *   <paket>/LaytonBuilder.exe
+ *   <paket>/LaytonAzran.exe
  *   <paket>/python/python.exe          eingebettetes Python
  *   <paket>/src/tools/builder.py       Bau-Treiber
  *   <paket>/game/                      Ausgabe (game/out/port.exe ...)
  *
  * Aufruf:
- *   LaytonBuilder.exe [dump.3ds] [--out <ordner>] [--headless]
+ *   LaytonAzran.exe [dump.3ds] [--out <ordner>] [--headless]
  *   --headless: kein Fenster, baut sofort (Dump Pflicht), Exitcode des
  *   Builders; Log in <ordner>/builder.log und auf der Konsole des Aufrufers.
+ *   LaytonAzran.exe --prepare [--game=<dump>] [--out <ordner>]
+ *   Einrichtungsschritt fuer RecompLauncher (builder.py prepare): ohne
+ *   Fenster, Ausgabe auf stdout, baut nur bei Bedarf.
+ *   LaytonAzran.exe --play [--out <ordner>] [Optionen fuer port.exe ...]
+ *   startet das gebaute Spiel, wartet darauf und gibt dessen Exitcode
+ *   weiter (EXIT_NOT_BUILT, wenn es noch nicht gebaut ist).
+ *   Ordner ohne --out: %RECOMPLAUNCHER_DATA%/game, sonst <paket>/game.
  *
  * Nutzertexte englisch (Paket fuer Endnutzer). Gebaut mit dem gebuendelten
- * zig (tools/make_builder.py): zig cc starter.c starter.rc -o LaytonBuilder.exe
+ * zig (tools/make_builder.py): zig cc starter.c starter.rc -o LaytonAzran.exe
  */
 #define WIN32_LEAN_AND_MEAN
 #ifndef UNICODE
@@ -38,7 +45,7 @@
 #include <string.h>
 #include <wchar.h>
 
-#define APP_TITLE L"Professor Layton and the Azran Legacy - Port Builder"
+#define APP_TITLE L"Professor Layton and the Azran Legacy - PC Port"
 #define WM_APP_LINE (WM_APP + 1)
 #define WM_APP_EXIT (WM_APP + 2)
 #define ID_CHOOSE 101
@@ -46,11 +53,13 @@
 #define ID_FOLDER 103
 #define ID_TIMER 104
 #define PATHN 1024
+#define EXIT_NOT_BUILT 20     /* recomplauncher.json exit_codes */
 
 static wchar_t g_pkg[PATHN];      /* Ordner der exe */
 static wchar_t g_game[PATHN];     /* Ausgabeordner */
 static wchar_t g_dump[PATHN];
 static int g_headless = 0;
+static int g_prepare = 0;         /* --prepare: builder.py prepare statt build */
 static HWND g_wnd, g_log, g_status, g_bar, g_btn_choose, g_btn_play, g_btn_folder;
 static HANDLE g_proc = NULL, g_job = NULL;
 static volatile int g_running = 0;
@@ -58,7 +67,7 @@ static DWORD g_t0;
 static wchar_t g_step[256] = L"";
 static wchar_t g_error[1024] = L"";
 static FILE *g_logf = NULL;
-static HANDLE g_con = NULL;       /* Konsole des Aufrufers (headless) */
+static HANDLE g_con = NULL;       /* Ausgabe headless: stdout, sonst Konsole des Aufrufers */
 
 /* ---- Hilfen ---- */
 
@@ -251,13 +260,18 @@ static int start_build(void) {
                    L"Please extract the whole ZIP again.", file_exists(py) ? script : py);
         return 0;
     }
-    CreateDirectoryW(g_game, NULL);
+    SHCreateDirectoryExW(NULL, g_game, NULL);
     _snwprintf(logp, PATHN, L"%ls\\builder.log", g_game);
     if (g_logf) fclose(g_logf);
     g_logf = _wfopen(logp, L"wb");
 
-    _snwprintf(cmd, 4 * PATHN + 64, L"\"%ls\" -u \"%ls\" build \"%ls\" --game \"%ls\"",
-               py, script, g_dump, g_game);
+    if (g_prepare)
+        _snwprintf(cmd, 4 * PATHN + 64, L"\"%ls\" -u \"%ls\" prepare --game \"%ls\"%ls%ls%ls",
+                   py, script, g_game, g_dump[0] ? L" --rom \"" : L"", g_dump,
+                   g_dump[0] ? L"\"" : L"");
+    else
+        _snwprintf(cmd, 4 * PATHN + 64, L"\"%ls\" -u \"%ls\" build \"%ls\" --game \"%ls\"",
+                   py, script, g_dump, g_game);
     if (!CreatePipe(&rd, &wr, &sa, 0)) return 0;
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
     memset(&si, 0, sizeof(si));
@@ -287,7 +301,7 @@ static int start_build(void) {
     g_running = 1;
     g_t0 = GetTickCount();
     g_error[0] = 0;
-    {
+    if (!g_prepare) {
         wchar_t l[PATHN + 32];
         _snwprintf(l, PATHN + 32, L"Dump: %ls", g_dump);
         l[PATHN + 31] = 0;
@@ -327,7 +341,7 @@ static DWORD finish_build(void) {
         wchar_t exe[PATHN];
         port_exe_path(exe, PATHN);
         if (rc == 0 && file_exists(exe)) {
-            make_shortcut();
+            if (!g_prepare) make_shortcut();
             DWORD sec = (GetTickCount() - g_t0) / 1000;
             _snwprintf(g_step, 256, L"Done in %lu:%02lu. Click Play to start the game.",
                        sec / 60, sec % 60);
@@ -338,7 +352,7 @@ static DWORD finish_build(void) {
                                         L"See builder.log in the output folder.", rc);
         }
     }
-    log_write(g_step);
+    if (!g_prepare) log_write(g_step);     /* dort steht der Grund zuletzt */
     if (g_logf) {
         fclose(g_logf);
         g_logf = NULL;
@@ -510,26 +524,91 @@ static LRESULT CALLBACK wndproc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hw, msg, wp, lp);
 }
 
+/* ---- --play ---- */
+
+/* Haengt ein Argument so an, dass CommandLineToArgvW es wieder liest. */
+static int append_arg(wchar_t *cmd, size_t n, const wchar_t *arg) {
+    size_t k = wcslen(cmd), slashes = 0;
+    if (k + 2 * wcslen(arg) + 4 >= n) return 0;
+    cmd[k++] = L' ';
+    cmd[k++] = L'"';
+    for (; *arg; arg++) {
+        if (*arg == L'\\') {
+            slashes++;
+        } else {
+            if (*arg == L'"')
+                for (slashes++; slashes > 0; slashes--) cmd[k++] = L'\\';
+            slashes = 0;
+        }
+        cmd[k++] = *arg;
+    }
+    for (; slashes > 0; slashes--) cmd[k++] = L'\\';
+    cmd[k++] = L'"';
+    cmd[k] = 0;
+    return 1;
+}
+
+static int play_and_wait(int argc, wchar_t **argv) {
+    static wchar_t cmd[8 * PATHN];
+    wchar_t exe[PATHN];
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    DWORD rc = 1;
+    port_exe_path(exe, PATHN);
+    if (!file_exists(exe)) {
+        /* RecompLauncher zeigt zum Exitcode selbst einen Text. */
+        if (GetEnvironmentVariableW(L"RECOMPLAUNCHER", NULL, 0) == 0)
+            MessageBoxW(NULL, L"The game has not been built yet. Start LaytonAzran.exe and "
+                        L"choose your dump first.", APP_TITLE, MB_OK | MB_ICONERROR);
+        return EXIT_NOT_BUILT;
+    }
+    _snwprintf(cmd, 8 * PATHN, L"\"%ls\"", exe);
+    for (int i = 0; i < argc; i++)
+        if (!append_arg(cmd, 8 * PATHN, argv[i])) return 1;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, g_game, &si, &pi)) {
+        MessageBoxW(NULL, L"Could not start port.exe.", APP_TITLE, MB_OK | MB_ICONERROR);
+        return 1;
+    }
+    AllowSetForegroundWindow(pi.dwProcessId);
+    CloseHandle(pi.hThread);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    GetExitCodeProcess(pi.hProcess, &rc);
+    CloseHandle(pi.hProcess);
+    return (int)rc;
+}
+
 /* ---- Einstieg ---- */
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
     int argc = 0;
     wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     const wchar_t *dump = NULL, *outdir = NULL;
+    wchar_t **rest = (wchar_t **)calloc((size_t)argc + 1, sizeof(*rest));
+    wchar_t data[PATHN];
+    int nrest = 0, play_mode = argc > 1 && wcscmp(argv[1], L"--play") == 0;
     (void)prev;
     (void)cmdline;
 
     GetModuleFileNameW(NULL, g_pkg, PATHN);
     { wchar_t *s = wcsrchr(g_pkg, L'\\'); if (s) *s = 0; }
-    for (int i = 1; i < argc; i++) {
-        if (wcscmp(argv[i], L"--headless") == 0 || wcscmp(argv[i], L"--yes") == 0) g_headless = 1;
+    if (!rest) return 1;
+    for (int i = play_mode ? 2 : 1; i < argc; i++) {
+        if (play_mode) {
+            if (!outdir && wcscmp(argv[i], L"--out") == 0 && i + 1 < argc) outdir = argv[++i];
+            else rest[nrest++] = argv[i];
+        } else if (wcscmp(argv[i], L"--prepare") == 0) g_prepare = g_headless = 1;
+        else if (wcsncmp(argv[i], L"--game=", 7) == 0) dump = argv[i] + 7;
+        else if (wcscmp(argv[i], L"--headless") == 0 || wcscmp(argv[i], L"--yes") == 0) g_headless = 1;
         else if (wcscmp(argv[i], L"--out") == 0 && i + 1 < argc) outdir = argv[++i];
         else dump = argv[i];
     }
     if (outdir) {
         if (!GetFullPathNameW(outdir, PATHN, g_game, NULL)) _snwprintf(g_game, PATHN, L"%ls", outdir);
     } else {
-        _snwprintf(g_game, PATHN, L"%ls\\game", g_pkg);
+        DWORD n = GetEnvironmentVariableW(L"RECOMPLAUNCHER_DATA", data, PATHN);
+        _snwprintf(g_game, PATHN, L"%ls\\game", n > 0 && n < PATHN - 8 ? data : g_pkg);
     }
     { size_t n = wcslen(g_game); while (n > 3 && g_game[n - 1] == L'\\') g_game[--n] = 0; }
     if (dump) {
@@ -537,24 +616,29 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
         if (GetFullPathNameW(dump, PATHN, full, NULL)) dump = _wcsdup(full);
     }
 
+    if (play_mode) return play_and_wait(nrest, rest);
+
     if (g_headless) {
         DWORD rc;
-        if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+        HANDLE std = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (std != NULL && std != INVALID_HANDLE_VALUE && GetFileType(std) != FILE_TYPE_UNKNOWN) {
+            g_con = std;                  /* umgeleitet, z. B. vom Launcher gelesen */
+        } else if (AttachConsole(ATTACH_PARENT_PROCESS)) {
             g_con = CreateFileW(L"CONOUT$", GENERIC_WRITE, FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
                                 0, NULL);
             if (g_con == INVALID_HANDLE_VALUE) g_con = NULL;
         }
-        if (!dump) {
-            log_write(L"usage: LaytonBuilder.exe <dump.3ds> [--out <folder>] --headless");
+        if (!dump && !g_prepare) {
+            log_write(L"usage: LaytonAzran.exe <dump.3ds> [--out <folder>] --headless");
             return 2;
         }
-        _snwprintf(g_dump, PATHN, L"%ls", dump);
+        _snwprintf(g_dump, PATHN, L"%ls", dump ? dump : L"");
         if (!start_build()) {
             log_write(g_error);
             return 2;
         }
         rc = finish_build();
-        if (rc != 0) log_write(g_error);
+        if (rc != 0 && !g_prepare) log_write(g_error);
         return (int)rc;
     }
 
@@ -569,10 +653,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
         wc.hInstance = inst;
         wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
         wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-        wc.lpszClassName = L"LaytonBuilder";
+        wc.lpszClassName = L"LaytonAzran";
         wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
         RegisterClassExW(&wc);
-        CreateWindowExW(WS_EX_ACCEPTFILES, L"LaytonBuilder", APP_TITLE, WS_OVERLAPPEDWINDOW,
+        CreateWindowExW(WS_EX_ACCEPTFILES, L"LaytonAzran", APP_TITLE, WS_OVERLAPPEDWINDOW,
                         CW_USEDEFAULT, CW_USEDEFAULT, 760, 520, NULL, NULL, inst, NULL);
         ShowWindow(g_wnd, show);
         UpdateWindow(g_wnd);

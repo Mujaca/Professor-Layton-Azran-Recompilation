@@ -142,7 +142,7 @@ python tools/modkit.py make-testmod --control --mods scratch/mods/ctl  # Kontrol
 
 ## Builder-Paket (Arbeitspaket 6)
 
-Ein ZIP fuer Endnutzer: Starter `LaytonBuilder.exe`, eingebettetes Python
+Ein ZIP fuer Endnutzer: Starter `LaytonAzran.exe` (bis v0.4.0 `LaytonBuilder.exe`), eingebettetes Python
 mit pyctr/pycryptodomex/capstone/ziglang, die Quellen des Baupfads und die
 Lizenztexte. Kein Spielinhalt; der Nutzer waehlt seinen Dump, gebaut wird
 auf seinem Rechner.
@@ -176,7 +176,7 @@ python tools/builder.py build "<dump>.3ds" --game scratch/game [--keep-build]
 **Starter** `tools/starter/starter.c` (+ `starter.rc`, `starter.manifest`):
 Win32 in C, gebaut von `make_builder.py` mit dem gebuendelten zig.
 Dateidialog, Drag & Drop auf Fenster oder exe, Kommandozeile
-`LaytonBuilder.exe <dump> [--out <ordner>] [--headless]`; startet
+`LaytonAzran.exe <dump> [--out <ordner>] [--headless]`; startet
 `python\python.exe src\tools\builder.py build ...` in einem Job-Objekt
 (Schliessen bricht den Bau samt zig ab), zeigt Log, Schritt, Laufzeit und
 Fortschritt, schreibt `<game>/builder.log`, legt nach Erfolg die
@@ -184,6 +184,24 @@ Verknuepfung `<game>/Play Professor Layton.lnk` an; Knopf "Play" startet
 `out/port.exe` mit Arbeitsverzeichnis `<game>`. Standardausgabe: `game\`
 neben dem Starter. `--headless` (Test/Skripte): kein Fenster, Exitcode des
 Builders.
+
+**RecompLauncher** (`recomplauncher.json`, liegt im Paket neben dem Starter;
+Format: <https://github.com/elripalda/RecompLauncher/blob/main/docs/DEVELOPERS.md>).
+Der Launcher schreibt nur nach `{data}` = `<spiel>/recompdata`, unser
+Spielordner ist dort `{data}/game`.
+
+* Einrichtung: `LaytonAzran.exe --prepare --game=<dump> --out <game>` ruft
+  `builder.py prepare` ohne Fenster auf. Zeilen `progress <0..1> <Text>`; bei
+  falschem Dump `wrong-input game <Grund>`, sonst steht der Grund zuletzt.
+* Der Schritt laeuft nach jedem Update erneut. `built.txt` (Pruefsumme ueber
+  `BUILD_INPUTS` und die zig-Version) passt noch: `progress 1 Already built`.
+  Sonst Neubau aus den entpackten Daten, der Dump ist dann nicht noetig
+  (`keeps_copy`, Marke `out/extracted.txt`). Beide Marken fehlen waehrend der
+  Arbeit, ein Abbruch gilt also nie als fertig.
+* Start: `LaytonAzran.exe --play --out <game> [Optionen]` startet
+  `out/port.exe`, wartet und gibt den Exitcode weiter (20 = nicht gebaut).
+* Neue oder umbenannte Schluessel in `port.ini` auch in `settings` der
+  `recomplauncher.json` nachziehen. Selbsttest: "RecompLauncher-Datei".
 
 **`tools/make_builder.py`** baut das ZIP reproduzierbar (Reihenfolge fest,
 Zeitstempel = Commitzeit, Starter deterministisch) aus dem Repo und einem

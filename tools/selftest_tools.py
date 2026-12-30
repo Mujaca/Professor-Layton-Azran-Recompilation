@@ -577,6 +577,89 @@ def test_builder_dumpcheck():
          "CODE_SHA256 gesetzt")
 
 
+def test_builder_prepare():
+    """builder.py prepare (RecompLauncher): falscher Dump, fehlende Daten,
+    fertig gebaut, geaenderte Quellen; ohne echten Bau."""
+    import contextlib
+    import hashlib
+    import io
+    import shutil
+    import builder
+    d = OUT / "prepare"
+    shutil.rmtree(d, ignore_errors=True)
+    (d / "game" / "out" / "exefs").mkdir(parents=True)
+    (d / "game" / "out" / "romfs").mkdir()
+    code = b"A" * 100
+    old = builder.CODE_SHA256, builder.LAUNCHER, builder.run_step
+    calls = []
+
+    def run(*args):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            try:
+                rc = builder.main(["prepare", "--game", str(d / "game")] + list(args))
+            except SystemExit as e:
+                rc = e.code
+        return rc, buf.getvalue().splitlines()
+
+    def fake_build(cmd, env=None, on_line=None):
+        calls.append(cmd)
+        need(not (d / "game" / "built.txt").exists(), "built.txt waehrend des Baus")
+        (d / "game" / "out" / "port.exe").write_bytes(b"x")
+        return True
+    try:
+        builder.CODE_SHA256 = hashlib.sha256(code).hexdigest()
+        builder.run_step = fake_build
+        bad = d / "bad.3ds"
+        bad.write_bytes(bytes(0x400))
+        rc, out = run("--rom", str(bad))
+        need(rc != 0 and out[-1].startswith("wrong-input game "), "falscher Dump: %s" % out)
+        rc, out = run()
+        need(rc != 0 and "again" in out[-1] and not calls, "ohne Daten: %s" % out)
+        (d / "game" / "out" / "exefs" / "code.bin").write_bytes(code)
+        for n in ("segments.json", "romfs_image.bin"):
+            (d / "game" / "out" / n).write_bytes(b"x")
+        rc, out = run()
+        need(rc != 0 and not calls, "abgebrochenes Entpacken gilt als fertig: %s" % out)
+        (d / "game" / "out" / "extracted.txt").write_text("1-1\n")
+        rc, out = run()
+        need(rc == 0 and len(calls) == 1 and "--prepare" not in calls[0], "Neubau: %s" % out)
+        rc, out = run()
+        need(rc == 0 and out[-1] == "progress 1 Already built" and len(calls) == 1,
+             "schon gebaut: %s" % out)
+        need(len({l.split()[1] for l in out[:-1] if l.startswith("progress ")}) == 1,
+             "Pruefen zeigt mehrere Zahlen: %s" % out)
+        (d / "game" / "built.txt").write_text("alt\n")
+        rc, out = run()
+        need(rc == 0 and len(calls) == 2, "geaenderte Quellen: %s" % out)
+    finally:
+        builder.CODE_SHA256, builder.LAUNCHER, builder.run_step = old
+
+
+def test_recomplauncher_json():
+    """recomplauncher.json passt zu Starter, Dumppruefung und port.ini."""
+    import json
+    import re
+    import builder
+    import make_builder
+    c = json.loads((ROOT / "recomplauncher.json").read_text(encoding="utf-8"))
+    exe = make_builder.NAME + ".exe"
+    need(c["start"]["program"] == [exe] and c["prepare"]["program"] == [exe], "Programmname")
+    need(c["inputs"][0]["check"]["ids"] == ["%016X" % builder.EUR_PROGRAM_ID], "Titel-ID")
+    starter = (ROOT / "tools" / "starter" / "starter.c").read_text(encoding="utf-8")
+    code = re.search(r"#define EXIT_NOT_BUILT (\d+)", starter).group(1)
+    need(code in c["exit_codes"], "Exitcode %s fehlt" % code)
+    runtime = "".join(p.read_text(encoding="utf-8", errors="replace") for p in
+                      (ROOT / "core" / "runtime").rglob("*.c"))
+    for s in c["settings"]:
+        keys = [s["slider"]["key"]] if "slider" in s else list(s["choices"][0]["set"])
+        for k in keys:
+            sec, key = k.split("/")
+            need(re.search(r'win_config_set\("%s", "%s"' % (sec, key), runtime)
+                 or re.search(r'win_config_get\("%s", "%s"' % (sec, key), runtime),
+                 "port.ini kennt %s nicht" % k)
+
+
 def test_ldr_pc_stack_return():
     """`ldr pc,[sp],#imm` ist ein Epilog (Rueckkehr), kein indirekter Aufruf.
 
@@ -656,6 +739,8 @@ TESTS = [
     ("ldr pc aus SP = Rueckkehr", test_ldr_pc_stack_return),
     ("pc-relative LR = Fortsetzung", test_pc_relative_lr_continuation),
     ("Builder Dumppruefung (synthetisch)", test_builder_dumpcheck),
+    ("Builder prepare (RecompLauncher)", test_builder_prepare),
+    ("RecompLauncher-Datei", test_recomplauncher_json),
 ]
 
 
