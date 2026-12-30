@@ -352,8 +352,9 @@ What you need
 -------------
 * Windows 10/11 (64-bit) with a Direct3D 11 graphics card
 * about 3 GB of free disk space
-* a DECRYPTED dump of the English European cartridge (product code CTR-P-AL6P),
-  as a .3ds file, e.g. made with GodMode9 on your own console
+* a DECRYPTED dump of a European cartridge (English or German; French, Spanish,
+  Italian and Dutch are untested), as a .3ds file, e.g. made with GodMode9
+  on your own console
   ("Dump cart", then "Decrypt file" on the .3ds).
 
 How to build
@@ -361,7 +362,7 @@ How to build
 1. Extract this ZIP to a folder you can write to (not "Program Files").
 2. Start LaytonAzran.exe and click "Choose dump..." (or drop the .3ds
    onto the window or onto LaytonAzran.exe).
-3. The builder checks the dump (English European release, decrypted, intact) and
+3. The builder checks the dump (European release, decrypted, intact) and
    then builds the game. The first build takes several minutes.
 4. Click "Play" (next time, start LaytonAzran.exe again), or use "Play Professor Layton" in the "game" folder
    (or start game\\out\\port.exe directly).

@@ -156,14 +156,16 @@ python tools/builder.py build "<dump>.3ds" --game scratch/game [--keep-build]
 
 * Pruefung (`check_dump`, Reihenfolge so, dass die Meldung hilft): Datei
   vorhanden; NCSD-Kopf (sonst Hinweis CIA/CXI/kein Dump); Partition 0 ist
-  NCCH; Produktcode/Programm-ID = `CTR-P-AL6P`/`00040000000F3000` (andere
-  `CTR-P-AL6x` = falsche Region oder Sprache, sonst falsches Spiel; beide Felder sind nie
-  verschluesselt); Datei nicht abgeschnitten; entschluesselt (ExeFS beginnt
+  NCCH; Produktcode/Programm-ID stehen in `EDITIONS` (sechs europaeische Module,
+  eines je Sprache; andere `CTR-P-AL6x` = falsche Region, sonst falsches Spiel;
+  beide Felder sind nie verschluesselt); Datei nicht abgeschnitten; entschluesselt (ExeFS beginnt
   mit `.code`, RomFS mit `IVFC` - unabhaengig vom NoCrypto-Flag); SHA-256
-  des ExeFS-`.code` = `CODE_SHA256` (der Dump, aus dem alle Adressen im
-  Repo stammen). Meldungen englisch. Selbsttest mit synthetischen Koepfen:
+  des ExeFS-`.code` = Eintrag in `EDITIONS` (Englisch und Deutsch, an Dumps
+  geprueft). Die uebrigen Sprachen sind ungetestet: dort muss der entpackte Code
+  bis auf das Sprachbyte (`LANG_OFFSET`) gleich sein (`CODE_MASKED_SHA256`). Meldungen englisch. Selbsttest mit synthetischen Koepfen:
   `tools/selftest_tools.py` ("Builder Dumppruefung").
-* Bau: `game.json` und `seeds.txt` in den Zielordner kopieren, dann
+* Bau: `game.json` (mit dem Produktcode der Ausgabe) und `seeds.txt` in den
+  Zielordner schreiben, dann
   `tools/build.py --prepare --game <game> --rom <dump>` wie im Repo; Ergebnis im Repo-Layout `<game>/out/port.exe`,
   `out/exefs/`, `out/romfs/`, `out/romfs_image.bin`. port.exe findet die
   Daten auch bei Start aus `out/` (core/runtime/main.c `data_root_fallback`,

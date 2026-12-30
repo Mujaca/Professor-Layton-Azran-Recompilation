@@ -538,44 +538,58 @@ def test_builder_dumpcheck():
     d = OUT / "dumpcheck"
     d.mkdir(parents=True, exist_ok=True)
     code = b"A" * 100
-    good_hash = hashlib.sha256(code).hexdigest()
+    old = builder.EDITIONS, builder.masked_sha256
 
-    def expect(name, data, want, **kw):
+    def expect(name, data, want):
         f = d / (name + ".3ds")
         f.write_bytes(data)
         try:
-            builder.check_dump(str(f), code_sha256=kw.get("h", good_hash))
+            builder.check_dump(str(f))
             got = "ok"
         except builder.DumpError as e:
             got = e.code
             need(e.message and e.message.isascii(), "%s: Meldung englisch/ASCII" % name)
         need(got == want, "%s: erwartet %s, bekommen %s" % (name, want, got))
 
-    expect("ok", _fake_cci(), "ok")
-    expect("klein", b"x" * 100, "not_3ds")
-    expect("zufall", bytes(0x400), "not_3ds")
-    cia = bytearray(0x400)
-    struct.pack_into("<I", cia, 0, 0x2020)
-    expect("cia", bytes(cia), "cia")
-    ncch = bytearray(0x400)
-    ncch[0x100:0x104] = b"NCCH"
-    expect("cxi", bytes(ncch), "ncch")
-    expect("usa", _fake_cci(product=b"CTR-P-AL6E", program_id=0x00040000000F2F00), "wrong_region")
-    expect("jpn", _fake_cci(product=b"CTR-P-AL6J", program_id=0x0004000000000001), "wrong_region")
-    expect("ger", _fake_cci(product=b"CTR-P-AL6D", program_id=0x0004000000000002), "wrong_region")
-    expect("anderes", _fake_cci(product=b"CTR-P-ABCD", program_id=0x0004000000001234), "wrong_game")
-    expect("falsche_id", _fake_cci(program_id=0x0004000000001234), "wrong_game")
-    expect("verschluesselt", _fake_cci(encrypted=True), "encrypted")
-    expect("abgeschnitten", _fake_cci(truncate=0x100), "truncated")
-    expect("anderer_code", _fake_cci(code=b"B" * 100), "code_mismatch")
+    try:
+        # Pruefsummen des synthetischen Codes; ungetestete Ausgaben (sha256 None)
+        # gehen ueber den Code ohne Sprachbyte.
+        builder.EDITIONS = {p: e._replace(sha256=e.sha256 and hashlib.sha256(code).hexdigest())
+                            for p, e in old[0].items()}
+        builder.masked_sha256 = lambda raw: builder.CODE_MASKED_SHA256 if raw == code else ""
+        for p, e in old[0].items():
+            expect("ok_" + p[-1], _fake_cci(product=p.encode(), program_id=e.program_id), "ok")
+            expect("code_" + p[-1], _fake_cci(product=p.encode(), program_id=e.program_id,
+                                              code=b"B" * 100), "code_mismatch")
+        expect("klein", b"x" * 100, "not_3ds")
+        expect("zufall", bytes(0x400), "not_3ds")
+        cia = bytearray(0x400)
+        struct.pack_into("<I", cia, 0, 0x2020)
+        expect("cia", bytes(cia), "cia")
+        ncch = bytearray(0x400)
+        ncch[0x100:0x104] = b"NCCH"
+        expect("cxi", bytes(ncch), "ncch")
+        expect("usa", _fake_cci(product=b"CTR-P-AL6E", program_id=0x00040000000F2F00), "wrong_region")
+        expect("jpn", _fake_cci(product=b"CTR-P-AL6J", program_id=0x0004000000000001), "wrong_region")
+        expect("anderes", _fake_cci(product=b"CTR-P-ABCD", program_id=0x0004000000001234), "wrong_game")
+        expect("falsche_id", _fake_cci(program_id=0x00040000000F3100), "wrong_game")
+        expect("verschluesselt", _fake_cci(encrypted=True), "encrypted")
+        expect("abgeschnitten", _fake_cci(truncate=0x100), "truncated")
+    finally:
+        builder.EDITIONS, builder.masked_sha256 = old
+    expect("echte_summe", _fake_cci(), "code_mismatch")
+    expect("echte_summe_f", _fake_cci(product=b"CTR-P-AL6F", program_id=0x00040000000F3200),
+           "code_mismatch")
     try:
         builder.check_dump(str(d / "gibt_es_nicht.3ds"))
         need(False, "fehlende Datei akzeptiert")
     except builder.DumpError as e:
         need(e.code == "not_found", "fehlende Datei: " + e.code)
-    # Standardwert: Hash des echten EUR-.code, nicht der synthetische
-    need(builder.CODE_SHA256 != good_hash and len(builder.CODE_SHA256) == 64,
-         "CODE_SHA256 gesetzt")
+    # Der eigene Dump (out/): Sprachbyte ausgeblendet = Summe fuer die ungetesteten Ausgaben
+    raw = ROOT / "out" / "exefs" / "code.bin"
+    if raw.is_file():
+        need(builder.masked_sha256(raw.read_bytes()) == builder.CODE_MASKED_SHA256,
+             "CODE_MASKED_SHA256 passt nicht zu out/exefs/code.bin")
 
 
 def test_builder_prepare():
@@ -591,7 +605,7 @@ def test_builder_prepare():
     (d / "game" / "out" / "exefs").mkdir(parents=True)
     (d / "game" / "out" / "romfs").mkdir()
     code = b"A" * 100
-    old = builder.CODE_SHA256, builder.LAUNCHER, builder.run_step
+    old = builder.EDITIONS, builder.LAUNCHER, builder.run_step
     calls = []
 
     def run(*args):
@@ -609,7 +623,8 @@ def test_builder_prepare():
         (d / "game" / "out" / "port.exe").write_bytes(b"x")
         return True
     try:
-        builder.CODE_SHA256 = hashlib.sha256(code).hexdigest()
+        digest = hashlib.sha256(code).hexdigest()
+        builder.EDITIONS = {p: e._replace(sha256=digest) for p, e in old[0].items()}
         builder.run_step = fake_build
         bad = d / "bad.3ds"
         bad.write_bytes(bytes(0x400))
@@ -633,8 +648,23 @@ def test_builder_prepare():
         (d / "game" / "built.txt").write_text("alt\n")
         rc, out = run()
         need(rc == 0 and len(calls) == 2, "geaenderte Quellen: %s" % out)
+        # Anderes Modul (deutsch): neu entpacken, game.json der neuen Ausgabe,
+        # keine Dateien der alten; danach bleibt es beim Neubau ohne Dump deutsch.
+        (d / "game" / "out" / "romfs" / "alt.fa").write_bytes(b"x")
+        ger = d / "ger.3ds"
+        ger.write_bytes(_fake_cci(product=b"CTR-P-AL6D", program_id=0x00040000000F3100))
+        rc, out = run("--rom", str(ger))
+        need(rc == 0 and len(calls) == 3 and "--prepare" in calls[2], "anderes Modul: %s" % out)
+        need(not (d / "game" / "out" / "romfs" / "alt.fa").exists(), "alte Spieldaten")
+        need(builder.kept_product(str(d / "game")) == "CTR-P-AL6D", "game.json der Ausgabe")
+        (d / "game" / "out" / "romfs").mkdir(exist_ok=True)
+        (d / "game" / "out" / "extracted.txt").write_text(builder.dump_id(str(ger)) + "\n")
+        (d / "game" / "built.txt").write_text("alt\n")
+        rc, out = run()
+        need(rc == 0 and len(calls) == 4 and "--prepare" not in calls[3]
+             and builder.kept_product(str(d / "game")) == "CTR-P-AL6D", "Neubau deutsch: %s" % out)
     finally:
-        builder.CODE_SHA256, builder.LAUNCHER, builder.run_step = old
+        builder.EDITIONS, builder.LAUNCHER, builder.run_step = old
 
 
 def test_recomplauncher_json():
@@ -646,7 +676,8 @@ def test_recomplauncher_json():
     c = json.loads((ROOT / "recomplauncher.json").read_text(encoding="utf-8"))
     exe = make_builder.NAME + ".exe"
     need(c["start"]["program"] == [exe] and c["prepare"]["program"] == [exe], "Programmname")
-    need(c["inputs"][0]["check"]["ids"] == ["%016X" % builder.EUR_PROGRAM_ID], "Titel-ID")
+    need(c["inputs"][0]["check"]["ids"] == ["%016X" % e.program_id for e in builder.EDITIONS.values()],
+         "Titel-IDs")
     starter = (ROOT / "tools" / "starter" / "starter.c").read_text(encoding="utf-8")
     code = re.search(r"#define EXIT_NOT_BUILT (\d+)", starter).group(1)
     need(code in c["exit_codes"], "Exitcode %s fehlt" % code)

@@ -71,8 +71,9 @@ Python, the Zig C compiler, the recompiler and runtime sources and their
 license texts) and installs or downloads nothing. It contains no game content.
 
 1. You need Windows 10/11 (x64) with a Direct3D 11 GPU, about 3 GB of free
-   disk space and a **decrypted** dump of the English European
-   cartridge (`CTR-P-AL6P`, `.3ds`, e.g. made with GodMode9 on your own console).
+   disk space and a **decrypted** dump of a European cartridge
+   (see [supported versions](#supported-versions); `.3ds`, e.g. made with
+   GodMode9 on your own console).
 2. Download `LaytonAzran-<version>-Windows-x64.zip` from the
    [Releases](https://github.com/Mujaca/Professor-Layton-Azran-Recompilation/releases)
    page, extract it to a folder you can write to and start
@@ -106,12 +107,30 @@ are always checked against the pinned SHA-256). Pushing a tag `v*` runs the
 GitHub workflow `.github/workflows/release-builder.yml`, which builds the
 package the same way and attaches it to a new release.
 
+## Supported versions
+
+The language of the game is the language of your cartridge.
+
+| Language | Product code | Title ID | Status |
+| --- | --- | --- | --- |
+| English | `CTR-P-AL6P` | `00040000000F3000` | tested |
+| German | `CTR-P-AL6D` | `00040000000F3100` | starts, first scenes tested |
+| French | `CTR-P-AL6F` | `00040000000F3200` | untested |
+| Spanish | `CTR-P-AL6S` | `00040000000F3300` | untested |
+| Italian | `CTR-P-AL6I` | `00040000000F3400` | untested |
+| Dutch | `CTR-P-AL6H` | `00040000000F3500` | untested |
+
+The English and German programs are identical except for one byte, the number
+of the language. The builder accepts an untested version only if its program
+matches in the same way. If you have one of these cartridges, please report
+whether it works.
+
 ## Requirements (building from source)
 
 * Windows 10/11 (x64), a GPU with Direct3D 11
 * Python 3.10+
-* A **decrypted** dump of the English EUR cartridge (`CTR-P-AL6P`,
-  `.3ds`, e.g. made with GodMode9 on your own console)
+* A **decrypted** dump of a European cartridge
+  ([supported versions](#supported-versions); `.3ds`, e.g. made with GodMode9 on your own console)
 
 ## Building from source
 
@@ -185,14 +204,15 @@ compiled to a normal Windows program. No 3DS emulator is needed or included.
 **Where do I get the game?** From your own cartridge. The project does not
 provide or link to ROMs. The dump must be a decrypted `.3ds` file.
 
-**Which version of the game works?** Only the English European cartridge
-`CTR-P-AL6P`. The US, Japanese and other versions are not supported.
+**Which version of the game works?** The European cartridges, see
+[supported versions](#supported-versions). The US, Japanese and other versions
+are not supported.
 
-**Can I play in German, French, Italian, Spanish or Dutch?** Not yet. The supported
-cartridge contains only English text and voices; the other European languages
-were sold as separate cartridges, which the port does not support so far. The
-language setting in the options menu only changes the menu itself (English or
-German).
+**Can I play in German, French, Spanish, Italian or Dutch?** Yes, with the
+cartridge of that language: in Europe every language was sold as its own
+cartridge, and each contains only that language. English and German are tested,
+the others are not. The language setting in the options menu only changes the
+menu itself (English or German).
 
 **Does it run on Linux, macOS or the Steam Deck?** Only Windows 10/11 is
 supported and tested.

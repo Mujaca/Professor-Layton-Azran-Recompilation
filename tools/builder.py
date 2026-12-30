@@ -32,7 +32,9 @@ Alle anderen Zeilen sind Log.
 Meldungen fuer den Nutzer sind englisch (Paket fuer Endnutzer).
 """
 import argparse
+import collections
 import hashlib
+import json
 import os
 import shutil
 import struct
@@ -43,18 +45,32 @@ import time
 
 TOOLS = os.path.dirname(os.path.abspath(__file__))
 
-# --- Kennung der unterstuetzten Ausgabe (EUR-Modul) ---------------------------
+# --- Kennung der unterstuetzten Ausgaben (EUR-Module) -------------------------
 # Programm-ID und Produktcode stehen unverschluesselt im NCCH-Kopf (0x118,
-# 0x150). Der SHA-256 des (komprimierten) ExeFS-.code ist der des Dumps, aus
-# dem seeds.txt und alle Adressen im Repo stammen; er steht auch
-# im ExeFS-Kopf des Dumps selbst. Kein Spielinhalt, nur Pruefsummen.
-EUR_PROGRAM_ID = 0x00040000000F3000
-EUR_PRODUCT = "CTR-P-AL6P"
+# 0x150). In Europa ist jede Sprache ein eigenes Modul. An den Dumps AL6P und
+# AL6D geprueft: der entpackte Code ist bis auf ein Byte gleich, die Nummer der
+# Sprache in `mov r1, #n` (LANG_OFFSET); sie waehlt lt6_uk.fa, lt6_ge.fa, ...
+# seeds.txt und alle Adressen im Repo gelten deshalb fuer jede Ausgabe, deren
+# Code ohne dieses Byte CODE_MASKED_SHA256 ergibt. sha256 = Pruefsumme des
+# (komprimierten) ExeFS-.code, None = noch kein Dump getestet. Kein
+# Spielinhalt, nur Pruefsummen.
+Edition = collections.namedtuple("Edition", "program_id language sha256")
+EDITIONS = {
+    "CTR-P-AL6P": Edition(0x00040000000F3000, "English",
+                          "d662bc3649ad7d6781b0fb9f93e5649e84211342a7a65e02770128c8bf07fad4"),
+    "CTR-P-AL6D": Edition(0x00040000000F3100, "German",
+                          "b3e7df10e373ec0dc050c8e0da0d4de1564ec1f6dc788bcbee3190501670faa8"),
+    "CTR-P-AL6F": Edition(0x00040000000F3200, "French", None),
+    "CTR-P-AL6S": Edition(0x00040000000F3300, "Spanish", None),
+    "CTR-P-AL6I": Edition(0x00040000000F3400, "Italian", None),
+    "CTR-P-AL6H": Edition(0x00040000000F3500, "Dutch", None),
+}
+DEFAULT_PRODUCT = "CTR-P-AL6P"       # game.json im Repo
+LANG_OFFSET = 0x100B80 - 0x100000
+CODE_MASKED_SHA256 = "24345c40223d8607d579eaad86b9f83b612056576f73ad8e1f954ccfb8369c65"
 GAME_PREFIX = "CTR-P-AL6"
-CODE_SHA256 = "d662bc3649ad7d6781b0fb9f93e5649e84211342a7a65e02770128c8bf07fad4"
 REGION_NAMES = {"E": "North American", "J": "Japanese", "K": "Korean",
-                "C": "Chinese", "W": "Taiwanese", "D": "German",
-                "F": "French", "I": "Italian", "S": "Spanish", "H": "Dutch"}
+                "C": "Chinese", "W": "Taiwanese"}
 NOCRYPTO = 0x04          # NCCH-Flag 7, Bit 2
 MIN_FREE = 3 << 30       # RomFS-Dateien + Abbild + Zwischenstaende (~2.3 GiB)
 MIN_FREE_REBUILD = 1 << 30   # Spieldaten sind schon entpackt
@@ -77,7 +93,28 @@ def _u32(b, off):
     return struct.unpack_from("<I", b, off)[0]
 
 
-def check_dump(path, code_sha256=CODE_SHA256):
+def masked_sha256(raw):
+    """SHA-256 des entpackten Codes ohne das Sprachbyte; '' wenn unlesbar."""
+    from pyctr.type.exefs import decompress_code
+    try:
+        code = bytearray(decompress_code(raw))
+        code[LANG_OFFSET] = 0
+    except Exception:                    # kaputte Daten: jede Ausnahme heisst "passt nicht"
+        return ""
+    return hashlib.sha256(code).hexdigest()
+
+
+def code_ok(raw, product):
+    """Ist raw (ExeFS-.code) der bekannte Code dieser Ausgabe?"""
+    ed = EDITIONS.get(product)
+    if ed is None:
+        return False
+    if ed.sha256:
+        return hashlib.sha256(raw).hexdigest() == ed.sha256
+    return masked_sha256(raw) == CODE_MASKED_SHA256
+
+
+def check_dump(path):
     """Prueft einen Dump. Rueckgabe: dict mit Kennwerten; sonst DumpError
     (code: not_found, not_3ds, cia, ncch, truncated, wrong_region, wrong_game,
     encrypted, code_mismatch)."""
@@ -115,18 +152,19 @@ def check_dump(path, code_sha256=CODE_SHA256):
                             "(bad or corrupted dump).")
         program_id = struct.unpack_from("<Q", ncch, 0x118)[0]
         product = ncch[0x150:0x160].split(b"\0")[0].decode("ascii", "replace")
-        if product != EUR_PRODUCT or program_id != EUR_PROGRAM_ID:
-            if (product != EUR_PRODUCT and product.startswith(GAME_PREFIX)
-                    and len(product) == len(EUR_PRODUCT)):
+        ed = EDITIONS.get(product)
+        if ed is None or program_id != ed.program_id:
+            if (ed is None and product.startswith(GAME_PREFIX)
+                    and len(product) == len(DEFAULT_PRODUCT)):
                 region = REGION_NAMES.get(product[-1], "other")
                 raise DumpError("wrong_region", "This is the %s release of the game "
-                                "(%s). Only the English European release (%s) "
-                                "is supported."
-                                % (region, product, EUR_PRODUCT))
+                                "(%s). Only the European releases are supported."
+                                % (region, product))
             raise DumpError("wrong_game", "This is not Professor Layton and the Azran "
                             "Legacy (found product code '%s', title ID %016X; expected "
-                            "%s, %016X)." % (product, program_id, EUR_PRODUCT,
-                                             EUR_PROGRAM_ID))
+                            "for example %s, %016X)."
+                            % (product, program_id, DEFAULT_PRODUCT,
+                               EDITIONS[DEFAULT_PRODUCT].program_id))
         mu = 0x200 << ncch[0x188 + 6]
         flags7 = ncch[0x188 + 7]
         exefs_off = _u32(ncch, 0x1A0) * mu
@@ -150,13 +188,15 @@ def check_dump(path, code_sha256=CODE_SHA256):
                             "'Decrypt file (...)' on the .3ds) and select that file.")
         code_off, code_size = struct.unpack_from("<II", exefs, 8)
         f.seek(p0_off + exefs_off + 0x200 + code_off)
-        digest = hashlib.sha256(f.read(code_size)).hexdigest()
-        if digest != code_sha256:
+        code = f.read(code_size)
+        if not code_ok(code, product):
             raise DumpError("code_mismatch", "The game code in this dump does not match "
-                            "the known European release (bad, modified or patched dump?). "
-                            "Please dump the cartridge again.")
+                            "the known %s release (bad, modified or patched dump?). "
+                            "Please dump the cartridge again." % ed.language)
     return {"size": size, "program_id": program_id, "product": product,
-            "nocrypto_flag": bool(flags7 & NOCRYPTO), "code_sha256": digest}
+            "language": ed.language, "tested": bool(ed.sha256),
+            "nocrypto_flag": bool(flags7 & NOCRYPTO),
+            "code_sha256": hashlib.sha256(code).hexdigest()}
 
 
 # --- Bau -------------------------------------------------------------------
@@ -258,14 +298,34 @@ def dump_id(rom):
     return "%d-%d" % (st.st_size, st.st_mtime_ns)
 
 
-def kept_data(out):
+def kept_product(game):
+    """Ausgabe, deren Daten im Ordner liegen (game.json dort)."""
+    try:
+        with open(os.path.join(game, "game.json"), encoding="utf-8") as f:
+            product = json.load(f)["product_code"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return DEFAULT_PRODUCT
+    return product if product in EDITIONS else DEFAULT_PRODUCT
+
+
+def write_game_json(game, product):
+    """game.json des Repos mit dem Produktcode dieser Ausgabe (prepare.py prueft ihn)."""
+    with open(os.path.join(os.path.dirname(TOOLS), "game.json"), encoding="utf-8") as f:
+        info = json.load(f)
+    info["product_code"] = product
+    with open(os.path.join(game, "game.json"), "w", encoding="utf-8", newline="\n") as f:
+        json.dump(info, f, indent=2)
+        f.write("\n")
+
+
+def kept_data(out, product):
     """Kennung des vollstaendig entpackten Dumps in <out>, sonst ''."""
     code = os.path.join(out, "exefs", "code.bin")
     need = [code, os.path.join(out, "segments.json"), os.path.join(out, "romfs_image.bin")]
     if not all(os.path.isfile(p) for p in need) or not os.path.isdir(os.path.join(out, "romfs")):
         return ""
     with open(code, "rb") as f:
-        if hashlib.sha256(f.read()).hexdigest() != CODE_SHA256:
+        if not code_ok(f.read(), product):
             return ""
     return read_mark(os.path.join(out, "extracted.txt"))
 
@@ -310,8 +370,8 @@ def cmd_check(a):
         info = check_dump(a.rom)
     except DumpError as e:
         fail(e.message)
-    emit("OK: %s, title ID %016X, %.1f MiB, code SHA-256 %s"
-         % (info["product"], info["program_id"], info["size"] / 2**20, info["code_sha256"]))
+    emit("OK: %s (%s%s), title ID %016X, %.1f MiB, code SHA-256 %s"
+         % (info["product"], info["language"], "" if info["tested"] else ", untested", info["program_id"], info["size"] / 2**20, info["code_sha256"]))
     return 0
 
 
@@ -328,18 +388,22 @@ def cmd_build(a):
     rom = os.path.abspath(a.rom) if a.rom else None
 
     prog.step(0)
+    product = kept_product(game)
     if rom:
         try:
             info = check_dump(rom)
         except DumpError as e:
             fail_dump(e)
-        emit("dump OK: %s (%016X)" % (info["product"], info["program_id"]))
+        emit("dump OK: %s, %s (%016X)" % (info["product"], info["language"], info["program_id"]))
+        if not info["tested"]:
+            emit("note: the %s release has not been tested yet; its code matches the "
+                 "tested releases." % info["language"])
         if os.path.normcase(os.path.dirname(rom)).startswith(os.path.normcase(out)):
             fail("Please keep the dump outside the output folder.")
     key = build_key()
     reuse = False                        # entpackte Spieldaten weiterverwenden
     if LAUNCHER:
-        kept = kept_data(out)
+        kept = kept_data(out, product)
         reuse = bool(kept) and (rom is None or kept == dump_id(rom))
         if reuse and os.path.isfile(exe) and read_mark(built) == key:
             emit("progress 1 Already built")
@@ -372,8 +436,14 @@ def cmd_build(a):
                ZIG_GLOBAL_CACHE_DIR=os.path.join(build, "zig-cache"),
                ZIG_LOCAL_CACHE_DIR=os.path.join(build, "zig-cache"))
     # game.json und seeds.txt beschreiben das Spiel fuer den Core.
-    for name in ("game.json", "seeds.txt"):
-        shutil.copyfile(os.path.join(os.path.dirname(TOOLS), name), os.path.join(game, name))
+    if not reuse:
+        product = info["product"]
+        # sonst blieben beim Wechsel der Sprache Dateien der alten Ausgabe liegen
+        shutil.rmtree(os.path.join(out, "romfs"), ignore_errors=True)
+    if os.path.normcase(game) != os.path.normcase(os.path.dirname(TOOLS)):
+        write_game_json(game, product)
+        shutil.copyfile(os.path.join(os.path.dirname(TOOLS), "seeds.txt"),
+                        os.path.join(game, "seeds.txt"))
 
     prog.step(2 if reuse else 1)
     t_build = time.time()

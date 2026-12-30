@@ -7,10 +7,10 @@
     {
       "id": "game",
       "role": "game",
-      "label": "Your decrypted cartridge dump (.3ds) of the English European release, CTR-P-AL6P",
-      "help": "Dump your own cartridge with GodMode9, then use \"Decrypt file\" on the .3ds. Other regions and .cia files don't work.",
+      "label": "Your decrypted cartridge dump (.3ds) of a European release",
+      "help": "Dump your own cartridge with GodMode9, then use \"Decrypt file\" on the .3ds. The game is in the language of your cartridge: English and German are tested; French, Spanish, Italian and Dutch are not. Other regions and .cia files don't work.",
       "formats": [{ "type": "file", "extensions": ["3ds", "cci"] }],
-      "check": { "ids": ["00040000000F3000"] }
+      "check": { "ids": ["00040000000F3000", "00040000000F3100", "00040000000F3200", "00040000000F3300", "00040000000F3400", "00040000000F3500"] }
     }
   ],
   "prepare": {
