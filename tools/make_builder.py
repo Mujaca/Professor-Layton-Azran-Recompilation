@@ -3,6 +3,7 @@
   python tools/make_builder.py                         # Artefakte aus scratch/builder-cache/
   python tools/make_builder.py --cache D --out O       # anderer Cache-/Zielordner
   python tools/make_builder.py --print-artefacts       # Liste der noetigen Downloads
+  python tools/make_builder.py --target linux --sdl libSDL3.so.0    # Linux-Paket (tar.gz)
   python tools/make_builder.py --standin               # NUR LOKALER TEST, siehe unten
 
 Das Skript laedt nichts herunter. Die Artefakte in ARTEFACTS (eingebettetes
@@ -21,8 +22,12 @@ Paketinhalt (ZIP-Wurzel LaytonAzran-<version>-Windows-x64/):
   python/                  eingebettetes Python, Lib/site-packages mit
                            pyctr, pycryptodomex, capstone, ziglang;
                            pythonXY._pth: Suchpfad inkl. src\\tools, src\\core\\tools
-  src/                     LICENSE, game.json, seeds.txt, tools/ (nur Baupfad),
+  src/                     LICENSE, game.json, menu.json, seeds.txt, tools/ (nur Baupfad),
                            core/ (Submodul: Recompiler, Runtime, Lua)
+
+Das Linux-Paket (LaytonAzran-<version>-Linux-x64.tar.gz) hat denselben Aufbau:
+LaytonAzran (tools/starter/starter.sh) statt der exe, python/ von
+python-build-standalone, dazu lib/libSDL3.so.0.
 
 Reproduzierbar: feste Reihenfolge, Zeitstempel = Commitzeit von HEAD,
 deflate Stufe 9; der Starter wird mit festen Flags gebaut (zig/lld schreibt
@@ -35,12 +40,14 @@ Pakete aus deren site-packages (per RECORD) kopiert. Das Ergebnis heisst
 *-STANDIN.zip und ist nicht zur Veroeffentlichung bestimmt.
 """
 import argparse
+import gzip
 import hashlib
 import io
 import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import zipfile
@@ -76,14 +83,52 @@ ARTEFACTS = [
      "sha256": "69c3dfc3aff6a297ec4017aa904782c0e450eb988982d7f675d83edce27526fb", "license": "MIT (+ Lizenzen der mitgelieferten libc/libc++)"},
 ]
 
+# Linux-Paket (--target linux): dieselben Versionen, dazu SDL3 als Bibliothek.
+# SDL3 wird aus dem Quellpaket gebaut (.github/workflows, tools/starter/build_sdl.sh).
+ARTEFACTS_LINUX = [
+    {"kind": "python", "name": "cpython-3.12.16+20261215-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+     "version": "3.12.16",
+     "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/"
+            "cpython-3.12.16%2B20261215-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+     "sha256": "482ab7e324d42b0701f9ae88a8a86e9591b84a9a89d69e91d760796474609aad",
+     "license": "PSF-2.0 (python-build-standalone)"},
+    next(a for a in ARTEFACTS if a.get("project") == "pyctr"),
+    {"kind": "wheel", "name": "pycryptodomex-3.24.2-cp37-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+     "project": "pycryptodomex", "version": "3.24.2",
+     "url": "https://files.pythonhosted.org/packages/05/18/38963ed164a09e2de52f2f8308937254bb7c1ec42ef6a9873d793c62f1bd/"
+            "pycryptodomex-3.24.2-cp37-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+     "sha256": "e340408a601003f235b50117cd16f87b2a5b4760765aafe93340eeaadeb0414d",
+     "license": "BSD-2-Clause / Public Domain"},
+    {"kind": "wheel", "name": "capstone-5.0.9-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+     "project": "capstone", "version": "5.0.9",
+     "url": "https://files.pythonhosted.org/packages/d1/39/17747862222bb062e86b501f1f148d5ff589b77908b080d30f7f085cbfb7/"
+            "capstone-5.0.9-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+     "sha256": "273fd8d747d2e35c88f91450be51a603ecfaafb00d96d9f315dcb8689c86193e",
+     "license": "BSD-3-Clause"},
+    {"kind": "wheel", "name": "ziglang-0.17.1-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl",
+     "project": "ziglang", "version": "0.17.1",
+     "url": "https://files.pythonhosted.org/packages/59/e3/2a34676370a11c36b7cd04ffb2439c1089c0530cf4b01408c77cf7f8d9c3/"
+            "ziglang-0.17.1-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl",
+     "sha256": "ea6cc5d87b033cf0aedfbc8f9549a908cae6c50ac31f1698188fa48a74524b54",
+     "license": "MIT"},
+]
+# Teile des Linux-Pythons, die der Bau nicht braucht.
+LINUX_SKIP = ("python/include/", "python/share/", "python/lib/pkgconfig/", "python/lib/tcl", "python/lib/tk",
+              "python/lib/itcl", "python/lib/thread", "python/lib/libtcl", "python/lib/libtk",
+              "python/lib/python3.12/site-packages/", "python/lib/python3.12/idlelib/",
+              "python/lib/python3.12/tkinter/", "python/lib/python3.12/turtledemo/",
+              "python/lib/python3.12/ensurepip/", "python/lib/python3.12/lib2to3/", "python/lib/python3.12/test/")
+SDL_LIB = "libSDL3.so.0"
+
 # Quellen im Paket (git ls-files unter diesen Pfaden), je Git-Repo. Nur der
 # Baupfad: builder.py, build.py, Workaround-Tabelle und der Core (Submodul).
 SRC_PATHS = [
-    "LICENSE", "game.json", "seeds.txt",
+    "LICENSE", "game.json", "menu.json", "seeds.txt",
     "tools/builder.py", "tools/build.py", "tools/corepath.py", "tools/workarounds/",
 ]
 CORE_PATHS = [
     "LICENSE", "README.md", "tools/build.py", "tools/prepare.py", "tools/recomp/",
+    "tools/icon.py", "tools/menu_theme.py", "tools/upscale/apply.py",
     "runtime/", "third_party/",
 ]
 REPOS = [("", SRC_PATHS), ("core/", CORE_PATHS)]      # (Praefix im Paket, Pfade)
@@ -116,11 +161,13 @@ def git(*args, cwd=ROOT):
                           check=True).stdout.strip()
 
 
-def print_artefacts():
+def print_artefacts(artefacts):
     print("Benoetigte Artefakte (in den Cache-Ordner legen):")
-    for a in ARTEFACTS:
+    for a in artefacts:
         print("  %-48s %s\n      %s\n      sha256: %s" % (
             a["name"], a["license"], a["url"], a["sha256"] or "(noch festzulegen)"))
+    if artefacts is not ARTEFACTS:
+        return
     print("Alternative fuer die Wheels:\n  pip download --no-deps --only-binary=:all: "
           "--platform win_amd64 --python-version 3.10 -d <cache> "
           + " ".join("%s==%s" % (a["project"], a["version"])
@@ -132,11 +179,16 @@ def print_artefacts():
 class Stage:
     """Sammelt Dateien (Paketpfad -> Bytes oder Quelldatei)."""
 
-    def __init__(self):
+    def __init__(self, site="python/Lib/site-packages/"):
         self.files = {}
+        self.exe = set()          # ausfuehrbar (nur im tar von Bedeutung)
+        self.links = {}           # Paketpfad -> Ziel
+        self.site = site          # Ordner der Python-Pakete
 
-    def add_bytes(self, rel, data):
+    def add_bytes(self, rel, data, exe=False):
         self.files[rel.replace("\\", "/")] = ("b", data)
+        if exe:
+            self.exe.add(rel)
 
     def add_file(self, rel, src):
         self.files[rel.replace("\\", "/")] = ("f", src)
@@ -162,6 +214,24 @@ def stage_python_embed(st, zip_path):
     if pth is None:
         raise SystemExit("FEHLER: keine ._pth-Datei in %s" % zip_path)
     return pth[:-len("._pth")]           # z. B. python310
+
+
+def stage_python_linux(st, tar_path):
+    """python-build-standalone (install_only_stripped): python/bin, python/lib."""
+    with tarfile.open(tar_path) as t:
+        for m in t:
+            if m.name.startswith(LINUX_SKIP) or (m.name.startswith("python/bin/") and
+                                                 not m.name.startswith("python/bin/python3.12")):
+                continue
+            if m.issym():
+                st.links[m.name] = m.linkname
+            elif m.isfile():
+                st.add_bytes(m.name, t.extractfile(m).read(), exe=bool(m.mode & 0o100))
+    if "python/bin/python3.12" not in st.files:
+        raise SystemExit("FEHLER: python3.12 fehlt in %s" % tar_path)
+    # Suchpfad wie python310._pth unter Windows, relativ zu site-packages
+    up = "../" * 4
+    st.add_bytes(st.site + "layton.pth", ("%ssrc/tools\n%ssrc/core/tools\n" % (up, up)).encode())
 
 
 def stage_python_standin(st, pydir):
@@ -207,7 +277,7 @@ def stage_wheel(st, whl):
                     name = "/".join(parts[2:])
                 else:
                     continue                # scripts/headers/data: nicht noetig
-            st.add_bytes("python/Lib/site-packages/" + name, z.read(info))
+            st.add_bytes(st.site + name, z.read(info), exe=bool(info.external_attr >> 16 & 0o100))
 
 
 def stage_installed(st, sp, project, version):
@@ -282,14 +352,16 @@ def write_pth(st, ver):
                   "..\\src\\core\\tools\r\n" % ver).encode())
 
 
-def stage_licenses(st, wheels, ver_info):
+def stage_licenses(st, wheels, ver_info, linux=False):
     lic = {}
     lic["LICENSES/LaytonPort-GPL-3.0.txt"] = st.read("src/LICENSE")
-    if "python/LICENSE.txt" in st.files:
-        lic["LICENSES/Python/LICENSE.txt"] = st.read("python/LICENSE.txt")
-    lic["LICENSES/Lua/LICENSE"] = st.read("src/core/third_party/lua/LICENSE")
+    for p in ("python/LICENSE.txt", "python/lib/python3.12/LICENSE.txt"):
+        if p in st.files:
+            lic["LICENSES/Python/LICENSE.txt"] = st.read(p)
+    for name, d in (("Lua", "lua"), ("Vulkan-Headers", "vulkan"), ("SDL3", "SDL3")):
+        lic["LICENSES/%s/LICENSE" % name] = st.read("src/core/third_party/%s/LICENSE" % d)
     for project, version in wheels:
-        prefix = "python/Lib/site-packages/%s-%s.dist-info/" % (project, version)
+        prefix = "%s%s-%s.dist-info/" % (st.site, project, version)
         for rel in sorted(st.files):
             if not rel.startswith(prefix):
                 continue
@@ -299,13 +371,19 @@ def stage_licenses(st, wheels, ver_info):
                                                                    "COPYRIGHT", "NOTICE")):
                 lic["LICENSES/%s/%s" % (project, tail)] = st.read(rel)
     # zig: LICENSE liegt auch im Paketordner (gleicher Text wie dist-info)
-    zl = "python/Lib/site-packages/ziglang/LICENSE"
+    zl = st.site + "ziglang/LICENSE"
     if zl in st.files:
         lic["LICENSES/ziglang/LICENSE"] = st.read(zl)
     for k, v in lic.items():
         st.add_bytes(k, v)
     txt = THIRD_PARTY % ver_info
-    st.add_bytes("LICENSES/THIRD_PARTY.txt", txt.replace("\n", "\r\n").encode())
+    if linux:
+        for a, b in THIRD_PARTY_LINUX:
+            if a not in txt:
+                raise SystemExit("FEHLER: THIRD_PARTY_LINUX passt nicht: %r" % a)
+            txt = txt.replace(a, b)
+        txt = txt.replace("\\", "/")
+    st.add_bytes("LICENSES/THIRD_PARTY.txt", (txt if linux else txt.replace("\n", "\r\n")).encode())
 
 
 THIRD_PARTY = """Third-party components in this package
@@ -334,9 +412,80 @@ component keeps its own license; the full texts are in this folder.
   mingw-w64 runtime (see ziglang\\licenses\\ziglang\\lib\\libc\\mingw\\COPYING).
 * Lua 5.4.7 (compiled into port.exe) - MIT License; see Lua\\LICENSE.
   https://www.lua.org
+* Vulkan headers 1.4.370 (used to compile port.exe) - Apache-2.0 OR MIT, used
+  under MIT; see Vulkan-Headers\\LICENSE. https://github.com/KhronosGroup/Vulkan-Headers
+* SDL 3.2.10 headers (source only, not used by the Windows build) - zlib License;
+  see SDL3\\LICENSE. https://www.libsdl.org
 
 No game content (code, graphics, sound, text) and no keys are included.
 The game is built on your computer from your own dump.
+"""
+
+THIRD_PARTY_LINUX = [
+    ("(embeddable distribution) - folder", "(python-build-standalone) - folder"),
+    ("  lists the licenses of the libraries included in the Windows build\n"
+     "  (OpenSSL, libffi, bzip2, xz, zlib, SQLite, the Microsoft C runtime ...).\n"
+     "  Source: https://www.python.org/\n",
+     "  lists the licenses of included libraries (OpenSSL, libffi, bzip2, xz, zlib,\n"
+     "  SQLite ...). Source: https://github.com/astral-sh/python-build-standalone\n"),
+    ("capstone.dll", "libcapstone.so"),
+    ("  LaytonAzran.exe itself is compiled with this Zig and links parts of the\n"
+     "  mingw-w64 runtime (see ziglang\\licenses\\ziglang\\lib\\libc\\mingw\\COPYING).\n", ""),
+    ("compiled into port.exe", "compiled into the game"),
+    ("used to compile port.exe", "used to compile the game"),
+    ("* SDL 3.2.10 headers (source only, not used by the Windows build) - zlib License;\n  see",
+     "* SDL 3 (headers 3.2.10, library lib/libSDL3.so.0 built from the unmodified 3.4.22\n"
+     "  release) - zlib License; see"),
+]
+
+README_LINUX = """Professor Layton and the Azran Legacy - native Linux port
+=====================================================
+
+This package builds the native Linux port of "Professor Layton and the
+Azran Legacy" from YOUR OWN dump of the game. It contains no game content.
+Everything needed to build is included (Python, the Zig C compiler, the
+recompiler and runtime sources, SDL 3); nothing is installed and nothing is
+downloaded.
+
+The Linux version is new and has been tested in WSL only, not yet on a real
+Linux graphics card. Please report problems:
+https://github.com/Mujaca/Professor-Layton-Azran-Recompilation/issues
+
+What you need
+-------------
+* 64-bit Linux (x86-64) with glibc 2.35 or newer (Ubuntu 22.04, Debian 12,
+  Fedora 36, SteamOS 3 ...)
+* a graphics card and driver with Vulkan 1.3
+* about 3 GB of free disk space
+* a DECRYPTED dump of a European cartridge (English or German; French, Spanish,
+  Italian and Dutch are untested), as a .3ds file, e.g. made with GodMode9
+  on your own console ("Dump cart", then "Decrypt file" on the .3ds).
+
+How to build and play
+---------------------
+1. Extract the archive to a folder you can write to.
+2. In a terminal in that folder:   ./LaytonAzran /path/to/your-dump.3ds
+   Started without a dump, it asks for one.
+3. The first build takes several minutes, then the game starts. Next time,
+   ./LaytonAzran starts the game right away.
+
+Your dump is only read; it is never copied or changed. The "game" folder
+contains the derived files (the program, extracted game data); do not share
+it. Save games are kept in game/out/savedata, settings in game/out/port.ini,
+logs in game/out/logs. Building again keeps them.
+
+Command line: ./LaytonAzran <dump.3ds> [--out <folder>] [--headless]
+(--headless only builds; the log is in <folder>/builder.log.)
+./LaytonAzran --play [--out <folder>] starts the built game directly.
+
+RecompLauncher (https://recomplauncher.com) can set up and start this
+package by itself; recomplauncher.json tells it how.
+
+Licenses
+--------
+The port is free software under the GNU GPL v3.0; its source code is in
+src/. Third-party components and their licenses: LICENSES/THIRD_PARTY.txt.
+This project is not affiliated with or endorsed by Nintendo or Level-5.
 """
 
 README = """Professor Layton and the Azran Legacy - native PC port
@@ -432,13 +581,41 @@ def write_zip(st, path, top, epoch):
     os.replace(tmp, path)
 
 
-def fetch_artefacts(cache):
+def write_tar(st, path, top, epoch):
+    """tar.gz: anders als zip behaelt es Ausfuehrungsrechte und Links."""
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as raw, \
+            gzip.GzipFile("", "wb", compresslevel=9, fileobj=raw, mtime=epoch) as gz, \
+            tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as t:
+        for rel in sorted(set(st.files) | set(st.links)):
+            ti = tarfile.TarInfo(top + "/" + rel)
+            ti.mtime = epoch
+            if rel in st.links:
+                ti.type, ti.linkname, ti.mode = tarfile.SYMTYPE, st.links[rel], 0o777
+                t.addfile(ti)
+                continue
+            data = st.read(rel)
+            ti.size, ti.mode = len(data), 0o755 if rel in st.exe else 0o644
+            t.addfile(ti, io.BytesIO(data))
+    os.replace(tmp, path)
+
+
+def add_starter_sh(st):
+    rel = "tools/starter/starter.sh"
+    data = head_blobs(ROOT, [rel], [rel]).get(rel)
+    if data is None:
+        with open(os.path.join(ROOT, rel), "rb") as f:
+            data = f.read()
+    st.add_bytes(NAME, data.replace(b"\r\n", b"\n"), exe=True)
+
+
+def fetch_artefacts(cache, artefacts):
     """Nur auf ausdruecklichen Wunsch (--fetch): fehlende Artefakte laden.
     Die Pruefung gegen die festgelegten SHA-256 bleibt beim Paketbau; eine
     veraenderte Datei bricht dort ab."""
     import urllib.request
     os.makedirs(cache, exist_ok=True)
-    for art in ARTEFACTS:
+    for art in artefacts:
         p = os.path.join(cache, art["name"])
         if os.path.isfile(p):
             continue
@@ -462,15 +639,21 @@ def main():
     ap.add_argument("--fetch", action="store_true",
                     help="fehlende Artefakte von ihrer URL in --cache laden (danach wie "
                          "immer per SHA-256 geprueft; fuer CI und einen leeren Cache)")
+    ap.add_argument("--target", choices=["windows", "linux"], default="windows")
+    ap.add_argument("--sdl", help="libSDL3.so.0 fuer --target linux")
     a = ap.parse_args()
+    linux = a.target == "linux"
+    if linux and (a.standin or not a.sdl or not os.path.isfile(a.sdl)):
+        ap.error("--target linux braucht --sdl <libSDL3.so.0> und geht nicht mit --standin")
+    artefacts = ARTEFACTS_LINUX if linux else ARTEFACTS
     if a.print_artefacts:
-        print_artefacts()
+        print_artefacts(artefacts)
         return 0
     if a.fetch:
-        fetch_artefacts(a.cache)
+        fetch_artefacts(a.cache, artefacts)
 
     t0 = time.time()
-    st = Stage()
+    st = Stage("python/lib/python3.12/site-packages/") if linux else Stage()
     core = os.path.join(ROOT, "core")
     if not os.path.isfile(os.path.join(core, "tools", "build.py")):
         raise SystemExit("FEHLER: Submodul core fehlt: git submodule update --init core")
@@ -483,7 +666,7 @@ def main():
         print("WARNUNG: Arbeitsbaum hat Aenderungen im Paketinhalt - nicht reproduzierbar")
     versions = {"python": "?"}
     used = []
-    wheels = [(x["project"], x["version"]) for x in ARTEFACTS if x["kind"] == "wheel"]
+    wheels = [(x["project"], x["version"]) for x in artefacts if x["kind"] == "wheel"]
 
     if a.standin:
         print("STAND-IN: Python aus %s, Pakete aus dessen site-packages" % a.standin_python)
@@ -495,7 +678,7 @@ def main():
             used.append(("%s %s (installiert, stand-in)" % (project, version_), "-", n))
     else:
         missing, bad = [], []
-        for art in ARTEFACTS:
+        for art in artefacts:
             p = os.path.join(a.cache, art["name"])
             if not os.path.isfile(p):
                 missing.append(art["name"])
@@ -513,21 +696,25 @@ def main():
             for b in bad:
                 print("FALSCH:", b)
             print()
-            print_artefacts()
+            print_artefacts(artefacts)
             return 1
-        for art in ARTEFACTS:
+        for art in artefacts:
             p = os.path.join(a.cache, art["name"])
             if art["kind"] == "python":
-                ver = stage_python_embed(st, p)
+                if linux:
+                    stage_python_linux(st, p)
+                else:
+                    ver = stage_python_embed(st, p)
                 versions["python"] = art["version"]
             else:
                 stage_wheel(st, p)
             used.append((art["name"], sha256_file(p), 0))
     for project, version_ in wheels:
         versions[project] = version_
-    write_pth(st, ver)
+    if not linux:
+        write_pth(st, ver)
     nsrc = stage_sources(st)
-    st.add_bytes("README.txt", README.replace("\n", "\r\n").encode())
+    st.add_bytes("README.txt", (README_LINUX if linux else README.replace("\n", "\r\n")).encode())
     # Aus HEAD wie die Quellen, sonst haengt das ZIP an core.autocrlf.
     rl = "recomplauncher.json"
     blob = head_blobs(ROOT, [rl], [rl]).get(rl)
@@ -535,9 +722,15 @@ def main():
         with open(os.path.join(ROOT, rl), "rb") as f:
             blob = f.read()
     st.add_bytes(rl, blob)
-    stage_licenses(st, wheels, versions)
-    with tempfile.TemporaryDirectory(prefix="mkbuilder-") as wd:
-        build_starter(st, wd)
+    stage_licenses(st, wheels, versions, linux)
+    if linux:
+        add_starter_sh(st)
+        with open(a.sdl, "rb") as f:
+            st.add_bytes("lib/" + SDL_LIB, f.read(), exe=True)
+        used.append((SDL_LIB, sha256_file(a.sdl), 0))
+    else:
+        with tempfile.TemporaryDirectory(prefix="mkbuilder-") as wd:
+            build_starter(st, wd)
     info = ["LaytonAzran package", "commit: %s%s" % (commit, " (dirty)" if dirty else ""),
             "core commit: %s" % git("rev-parse", "HEAD", cwd=core),
             "stand-in (NOT FOR RELEASE): %s" % ("yes" if a.standin else "no"),
@@ -547,10 +740,10 @@ def main():
     st.add_bytes("BUILDINFO.txt", ("\r\n".join(info) + "\r\n").encode())
 
     os.makedirs(a.out, exist_ok=True)
-    top = "%s-%s-Windows-x64" % (NAME, version)
-    zname = top + ("-STANDIN" if a.standin else "") + ".zip"
+    top = "%s-%s-%s-x64" % (NAME, version, "Linux" if linux else "Windows")
+    zname = top + ("-STANDIN" if a.standin else "") + (".tar.gz" if linux else ".zip")
     zpath = os.path.join(a.out, zname)
-    write_zip(st, zpath, top, epoch)
+    (write_tar if linux else write_zip)(st, zpath, top, epoch)
     size = os.path.getsize(zpath)
     print("Quellen: %d Dateien, Paket: %d Dateien" % (nsrc, len(st.files)))
     print("geschrieben: %s (%.1f MiB, sha256 %s) in %.0f s" % (

@@ -1,6 +1,6 @@
 # Professor Layton and the Azran Legacy – PC Port (Static Recompilation)
 
-A native Windows PC port of *Professor Layton and the Azran Legacy* (Nintendo
+A native Windows and Linux PC port of *Professor Layton and the Azran Legacy* (Nintendo
 3DS, European release), built by **static recompilation** – not an emulator.
 Play it in up to 10x resolution, with 60 or 120 FPS motion smoothing, mouse,
 keyboard or gamepad, and mods.
@@ -16,7 +16,8 @@ your machine.
 
 ## Features
 
-* Native Windows program with a Direct3D 11 renderer
+* Native program for Windows (Direct3D 11 or Vulkan, selectable in the options
+  menu, same picture) and Linux (Vulkan, new and experimental)
 * Internal resolution up to 10x, anti-aliasing and texture filters for sharp
   text and 2D graphics
 * Optional in-between frames for 60 or 120 FPS; the game logic keeps its
@@ -31,7 +32,7 @@ your machine.
 
 The game's ARM11 code is translated ahead of time into C (`core/tools/recomp`),
 and a custom runtime (`core/runtime/`) provides the 3DS kernel, system services,
-the PICA200 GPU (software rasterizer and a Direct3D 11 renderer), DSP audio and
+the PICA200 GPU (software rasterizer and a hardware renderer for Direct3D 11 or Vulkan), DSP audio and
 input. Both live in the shared
 [3DS Recomp Core](https://github.com/Mujaca/3DS-Recomp-Core), which can be used
 for other 3DS games too. The
@@ -105,7 +106,26 @@ and checksums: `python tools/make_builder.py --print-artefacts`,
 [`docs/TOOLS.md`](docs/TOOLS.md); `--fetch` downloads missing files, which
 are always checked against the pinned SHA-256). Pushing a tag `v*` runs the
 GitHub workflow `.github/workflows/release-builder.yml`, which builds the
-package the same way and attaches it to a new release.
+packages for Windows and Linux the same way and attaches them to a new release.
+
+### Linux
+
+The Linux version is new: so far it has only been tested in WSL, not on a real
+Linux graphics card or a Steam Deck. Please
+[report](https://github.com/Mujaca/Professor-Layton-Azran-Recompilation/issues)
+how it runs for you.
+
+1. You need 64-bit Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12,
+   SteamOS 3 ...), a graphics driver with Vulkan 1.3, about 3 GB of free disk
+   space and the same kind of dump as on Windows.
+2. Download `LaytonAzran-<version>-Linux-x64.tar.gz` from the
+   [Releases](https://github.com/Mujaca/Professor-Layton-Azran-Recompilation/releases)
+   page and extract it.
+3. Run `./LaytonAzran /path/to/your-dump.3ds` in that folder. It builds the
+   game (a few minutes) and starts it. Next time `./LaytonAzran` is enough.
+
+Everything is included (Python, compiler, SDL 3). The `game` folder has the
+same layout as on Windows; the program is `game/out/port`.
 
 ## Supported versions
 
@@ -127,7 +147,9 @@ whether it works.
 
 ## Requirements (building from source)
 
-* Windows 10/11 (x64), a GPU with Direct3D 11
+* Windows 10/11 (x64), a GPU with Direct3D 11 (`python core/tools/build.py
+  --game . --target linux` builds the Linux program from there, see
+  [`core/docs/LINUX.md`](https://github.com/Mujaca/3DS-Recomp-Core/blob/main/docs/LINUX.md))
 * Python 3.10+
 * A **decrypted** dump of a European cartridge
   ([supported versions](#supported-versions); `.3ds`, e.g. made with GodMode9 on your own console)
@@ -165,7 +187,7 @@ whether it works.
    (Double-clicking `out\port.exe` works too: it finds its data in the
    parent folder.)
 
-   The Direct3D 11 renderer is the default. `Esc` or `F1` opens the
+   The Direct3D 11 renderer is the default (`--renderer vulkan` uses Vulkan). `Esc` or `F1` opens the
    options menu inside the game. `--scale 2` (up to `10`) renders at a
    higher internal resolution; with it, `--texture-filter` (`linear`,
    `xbrz`, `sharp` or `net`) smooths text and 2D graphics that would
@@ -213,8 +235,10 @@ cartridge of that language: in Europe every language was sold as its own
 cartridge, and each contains only that language, so there is no language
 setting. English and German are tested, the others are not.
 
-**Does it run on Linux, macOS or the Steam Deck?** Only Windows 10/11 is
-supported and tested.
+**Does it run on Linux, macOS or the Steam Deck?** There is an
+experimental [Linux version](#linux), tested in WSL only; the Steam Deck is
+untested. A macOS version (Apple Silicon) can be compiled, but has never run on
+a real Mac, so there is no download for it.
 
 **Can I use my save files?** The port keeps its own saves in `out/savedata`.
 Importing saves from a console or an emulator is not tested.

@@ -1,8 +1,8 @@
-# Builds the end-user builder package (LaytonAzran-*-Windows-x64.zip, work package 6)
-# and attaches it to a GitHub release.
+# Builds the end-user builder packages (LaytonAzran-*-Windows-x64.zip and
+# LaytonAzran-*-Linux-x64.tar.gz, work package 6) and attaches them to a GitHub release.
 #
 # Trigger: pushing a tag like v0.1.0 (git tag v0.1.0 && git push origin v0.1.0),
-# or manually via "Run workflow" (then the ZIP is only kept as a workflow
+# or manually via "Run workflow" (then the packages are only kept as a workflow
 # artifact, no release is created).
 #
 # The package contains no game data: the build runs without the ROM. The
@@ -20,7 +20,28 @@ permissions:
   contents: write
 
 jobs:
+  sdl:   # SDL3 for the Linux package, built on glibc 2.35 from the pinned source release
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build SDL3
+        run: sh tools/starter/build_sdl.sh /tmp/sdl sdl-out
+
+      - name: Upload library
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdl3-linux
+          path: sdl-out/libSDL3.so.0
+          if-no-files-found: error
+
   package:
+    needs: sdl
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -38,15 +59,27 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Build package (downloads and verifies pinned artefacts)
+      - name: Build Windows package (downloads and verifies pinned artefacts)
         shell: pwsh
         run: python tools/make_builder.py --fetch --cache builder-cache --out dist
+
+      - name: Get SDL3 for Linux
+        uses: actions/download-artifact@v4
+        with:
+          name: sdl3-linux
+          path: sdl
+
+      - name: Build Linux package
+        shell: pwsh
+        run: python tools/make_builder.py --target linux --sdl sdl/libSDL3.so.0 --fetch --cache builder-cache --out dist
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: LaytonAzran
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
           if-no-files-found: error
 
       - name: Create GitHub release
@@ -55,16 +88,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $zip = Get-ChildItem dist/*.zip | Select-Object -First 1
-          $hash = (Get-FileHash $zip.FullName -Algorithm SHA256).Hash.ToLower()
+          $files = @(Get-ChildItem dist/*.zip) + @(Get-ChildItem dist/*.tar.gz)
+          if ($files.Count -ne 2) { throw "expected 2 packages, found $($files.Count)" }
+          $sums = ($files | ForEach-Object {
+            "SHA-256 of ``$($_.Name)``: ``$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())``"
+          }) -join "`n`n"
           $notes = @"
-          Builder package for the static recompilation of Professor Layton and the Azran Legacy (EUR).
+          Builder packages for the static recompilation of Professor Layton and the Azran Legacy (EUR).
 
-          It contains **no game data**. You need your own decrypted dump of the EUR cartridge (.3ds).
-          Extract the ZIP, start ``LaytonAzran.exe`` and pick your dump; see "Installing and playing" in the README.
+          They contain **no game data**. You need your own decrypted dump of the EUR cartridge (.3ds).
+          Windows: extract the ZIP, start ``LaytonAzran.exe`` and pick your dump. Linux: extract the tar.gz and run ``./LaytonAzran your-dump.3ds``.
+          See "Installing and playing" in the README.
 
-          SHA-256 of ``$($zip.Name)``: ``$hash``
+          $sums
 
           ``LaytonAzran.exe`` is not signed; Windows SmartScreen may warn on first start.
           "@
-          gh release create "$env:GITHUB_REF_NAME" $zip.FullName --title "$env:GITHUB_REF_NAME" --notes $notes
+          gh release create "$env:GITHUB_REF_NAME" $files.FullName --title "$env:GITHUB_REF_NAME" --notes $notes

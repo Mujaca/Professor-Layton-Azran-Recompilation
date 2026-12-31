@@ -17,7 +17,7 @@ Selbsttests liegen im Submodul `core/` (`git submodule update --init core`);
 | `python tools/modkit.py <befehl>` | RomFS-Dateien und `.fa`-Eintraege aus dem eigenen Dump auflisten/entpacken, Test-Mod erzeugen (siehe unten) |
 | `python tools/rendercmp.py <A> <B>` | Bildvergleich Software- gegen Hardware-Renderer auf denselben Gast-Frames (M9, siehe Szenen) |
 | `python tools/builder.py check\|build ...` | Dumppruefung + kompletter Bau in einen Ausgabeordner (Builder-Paket, siehe unten) |
-| `python tools/make_builder.py` | Builder-Paket (ZIP fuer Endnutzer) aus Repo + Artefakt-Cache bauen (siehe unten) |
+| `python tools/make_builder.py [--target linux --sdl D]` | Builder-Paket (ZIP bzw. tar.gz fuer Endnutzer) aus Repo + Artefakt-Cache bauen (siehe unten) |
 
 ## Szenen (`tools/scene.py`)
 
@@ -187,6 +187,16 @@ Verknuepfung `<game>/Play Professor Layton.lnk` an; Knopf "Play" startet
 neben dem Starter. `--headless` (Test/Skripte): kein Fenster, Exitcode des
 Builders.
 
+**Linux-Starter** `tools/starter/starter.sh` (im Paket `LaytonAzran`): dieselben
+Aufrufe wie die exe (`<dump>`, `--headless`, `--prepare`, `--play`, `--out`).
+Ohne Dump startet er das gebaute Spiel oder fragt nach (zenity, kdialog,
+Terminal). Das Paket (`make_builder.py --target linux --sdl libSDL3.so.0`) hat
+denselben Aufbau, Python von python-build-standalone (`ARTEFACTS_LINUX`) und
+`lib/libSDL3.so.0`; `builder.py` legt sie neben `out/port`. SDL3 baut der
+Workflow mit `tools/starter/build_sdl.sh` in ubuntu:22.04 aus dem Quellpaket.
+Das Debian-Paket von SDL3 taugt nicht zum Beilegen: es haengt fest an libXss,
+PulseAudio und PipeWire.
+
 **RecompLauncher** (`recomplauncher.json`, liegt im Paket neben dem Starter;
 Format: <https://github.com/elripalda/RecompLauncher/blob/main/docs/DEVELOPERS.md>).
 Der Launcher schreibt nur nach `{data}` = `<spiel>/recompdata`, unser
@@ -234,9 +244,9 @@ Die Wheels sind versionsunabhaengig (`py3-none`, `cp37-abi3`); ein anderes
 Python 3 als Embeddable aendert nur die erste Zeile. keystone und Pillow
 braucht der Baupfad nicht (pyctr importiert Pillow nur optional).
 Paketinhalt aus dem Repo (`SRC_PATHS`): `LICENSE`, `game.json`,
-`seeds.txt`, `tools/builder.py`, `build.py`, `corepath.py`,
+`menu.json`, `seeds.txt`, `tools/builder.py`, `build.py`, `corepath.py`,
 `tools/workarounds/`; aus dem Submodul (`CORE_PATHS`): `tools/build.py`,
-`prepare.py`, `tools/recomp/`, `runtime/`, `third_party/` (versionierte und neue, nicht ignorierte Dateien; Endungen
+`prepare.py`, `icon.py`, `menu_theme.py`, `upscale/apply.py`, `tools/recomp/`, `runtime/`, `third_party/` (versionierte und neue, nicht ignorierte Dateien; Endungen
 von Spieldaten werden abgelehnt). Die `pythonXY._pth` des Pakets setzt den
 Suchpfad (`Lib\site-packages`, `..\src\tools`,
 `..\src\core\tools`), denn eingebettetes Python

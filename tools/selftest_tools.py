@@ -620,7 +620,7 @@ def test_builder_prepare():
     def fake_build(cmd, env=None, on_line=None):
         calls.append(cmd)
         need(not (d / "game" / "built.txt").exists(), "built.txt waehrend des Baus")
-        (d / "game" / "out" / "port.exe").write_bytes(b"x")
+        (d / "game" / "out" / builder.PORT).write_bytes(b"x")
         return True
     try:
         digest = hashlib.sha256(code).hexdigest()
@@ -675,12 +675,14 @@ def test_recomplauncher_json():
     import make_builder
     c = json.loads((ROOT / "recomplauncher.json").read_text(encoding="utf-8"))
     exe = make_builder.NAME + ".exe"
-    need(c["start"]["program"] == [exe] and c["prepare"]["program"] == [exe], "Programmname")
+    need(c["start"]["program"] == c["prepare"]["program"] == [exe, make_builder.NAME], "Programmname")
     need(c["inputs"][0]["check"]["ids"] == ["%016X" % e.program_id for e in builder.EDITIONS.values()],
          "Titel-IDs")
     starter = (ROOT / "tools" / "starter" / "starter.c").read_text(encoding="utf-8")
     code = re.search(r"#define EXIT_NOT_BUILT (\d+)", starter).group(1)
     need(code in c["exit_codes"], "Exitcode %s fehlt" % code)
+    sh = (ROOT / "tools" / "starter" / "starter.sh").read_text(encoding="utf-8")
+    need("EXIT_NOT_BUILT=%s " % code in sh, "Exitcode in starter.sh")
     runtime = "".join(p.read_text(encoding="utf-8", errors="replace") for p in
                       (ROOT / "core" / "runtime").rglob("*.c"))
     for s in c["settings"]:

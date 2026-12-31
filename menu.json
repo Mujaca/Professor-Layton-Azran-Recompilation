@@ -1,0 +1,22 @@
+{
+  "colors": {
+    "background_top": "#FABE22", "background_bottom": "#C4581E",
+    "text": "#FFFAE8", "value": "#FFD65C", "help": "#FFFAE8",
+    "accent": "#FFD65C", "on_accent": "#5C2E0C",
+    "bar": "#5C2E0C", "item": "#7A4210", "item_selected": "#A8620E",
+    "border": "#FFD65C", "border_selected": "#FFD65C", "glow": "#FFF6AA",
+    "tab": "#5C2E0C", "tab_selected": "#FFF7D6", "tab_selected_text": "#5C2E0C",
+    "button_text": "#482018", "button_ink": "#483028", "button_face": "#FFFAEC"
+  },
+  "opacity": { "bar": 0.55, "tab": 0.5, "glow": 0.55 },
+  "pattern": { "kind": "diamonds", "size": 24, "strength": 0.07 },
+  "shape": { "item_radius": "pill", "tab_radius": 6, "border": 1.5 },
+  "style": { "tabs": "box", "selection": "glow" },
+  "font": { "name": "Segoe UI", "weight": 700 },
+  "texts": {
+    "CIRCLE_UP": ["Laufen: oben", "Move up"],
+    "CIRCLE_DOWN": ["Laufen: unten", "Move down"],
+    "CIRCLE_LEFT": ["Laufen: links", "Move left"],
+    "CIRCLE_RIGHT": ["Laufen: rechts", "Move right"]
+  }
+}

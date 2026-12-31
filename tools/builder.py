@@ -44,6 +44,10 @@ import threading
 import time
 
 TOOLS = os.path.dirname(os.path.abspath(__file__))
+WINDOWS = os.name == "nt"
+PORT = "port.exe" if WINDOWS else "port"          # wie OUTPUT in core/tools/build.py
+OBJ = "obj" if WINDOWS else "obj-linux"
+SDL = "libSDL3.so.0"     # liegt im Linux-Paket unter lib/, port sucht sie neben sich
 
 # --- Kennung der unterstuetzten Ausgaben (EUR-Module) -------------------------
 # Programm-ID und Produktcode stehen unverschluesselt im NCCH-Kopf (0x118,
@@ -76,9 +80,11 @@ MIN_FREE = 3 << 30       # RomFS-Dateien + Abbild + Zwischenstaende (~2.3 GiB)
 MIN_FREE_REBUILD = 1 << 30   # Spieldaten sind schon entpackt
 # Alles, was port.exe bestimmt (relativ zur Paket-/Repo-Wurzel). Aendert sich
 # nichts davon, baut `prepare` nach einem Update nicht neu.
-BUILD_INPUTS = ["game.json", "seeds.txt", "tools/build.py", "tools/workarounds",
+BUILD_INPUTS = ["game.json", "menu.json", "seeds.txt", "tools/build.py", "tools/workarounds",
                 "core/tools/build.py", "core/tools/prepare.py", "core/tools/recomp",
-                "core/runtime", "core/third_party/lua"]
+                "core/tools/icon.py", "core/tools/menu_theme.py", "core/tools/upscale/apply.py",
+                "core/runtime", "core/third_party/lua", "core/third_party/vulkan",
+                "core/third_party/SDL3"]
 GEN_SHARE = 0.33         # Anteil des Recompilers am dritten Schritt (gemessen)
 
 
@@ -334,18 +340,28 @@ def watch_objects(build, prog, stop):
     """Fortschritt beim Kompilieren: fertige Objektdateien zaehlen."""
     import corepath
     core = corepath.core_module("build")
-    fixed = len(core.SOURCES) + len(core.LUA_SOURCES)
+    fixed = len(core.sources("windows" if WINDOWS else "linux")) + len(core.LUA_SOURCES) + 1     # + menu_theme.c
     last = -1
     while not stop.wait(2.0):
         try:
             total = fixed + sum(n.endswith(".c")
                                 for n in os.listdir(os.path.join(build, "gen")))
-            done = sum(n.endswith(".key") for n in os.listdir(os.path.join(build, "obj")))
+            done = sum(n.endswith(".key") for n in os.listdir(os.path.join(build, OBJ)))
         except OSError:
             continue
         if done and done != last:
             last = done
             prog.part(GEN_SHARE + (0.98 - GEN_SHARE) * done / total)
+
+
+def place_sdl(out):
+    """Linux-Paket: SDL3 neben port legen (im Repo fehlt lib/, dann gilt die des Systems)."""
+    src = os.path.join(os.path.dirname(os.path.dirname(TOOLS)), "lib", SDL)
+    if WINDOWS or not os.path.isfile(src):
+        return
+    dst = os.path.join(out, SDL)
+    shutil.copyfile(src, dst + ".new")
+    os.replace(dst + ".new", dst)        # ein laufendes Spiel behaelt die alte Datei
 
 
 def run_step(cmd, env=None, on_line=None):
@@ -383,7 +399,7 @@ def cmd_build(a):
     game = os.path.abspath(a.game)
     out = os.path.join(game, "out")
     build = os.path.join(game, "build")
-    exe = os.path.join(out, "port.exe")
+    exe = os.path.join(out, PORT)
     built, extracted = os.path.join(game, "built.txt"), os.path.join(out, "extracted.txt")
     rom = os.path.abspath(a.rom) if a.rom else None
 
@@ -406,6 +422,7 @@ def cmd_build(a):
         kept = kept_data(out, product)
         reuse = bool(kept) and (rom is None or kept == dump_id(rom))
         if reuse and os.path.isfile(exe) and read_mark(built) == key:
+            place_sdl(out)
             emit("progress 1 Already built")
             return 0
         if rom is None and not reuse:
@@ -425,7 +442,7 @@ def cmd_build(a):
         try:
             open(exe, "ab").close()       # schlaegt fehl, solange port.exe laeuft
         except OSError:
-            fail("port.exe is still running. Close the game and try again.")
+            fail("%s is still running. Close the game and try again." % PORT)
     drop_mark(built)
     if not reuse:
         drop_mark(extracted)
@@ -435,15 +452,15 @@ def cmd_build(a):
     env = dict(os.environ, PYTHONIOENCODING="utf-8",
                ZIG_GLOBAL_CACHE_DIR=os.path.join(build, "zig-cache"),
                ZIG_LOCAL_CACHE_DIR=os.path.join(build, "zig-cache"))
-    # game.json und seeds.txt beschreiben das Spiel fuer den Core.
+    # game.json, menu.json und seeds.txt beschreiben das Spiel fuer den Core.
     if not reuse:
         product = info["product"]
         # sonst blieben beim Wechsel der Sprache Dateien der alten Ausgabe liegen
         shutil.rmtree(os.path.join(out, "romfs"), ignore_errors=True)
     if os.path.normcase(game) != os.path.normcase(os.path.dirname(TOOLS)):
         write_game_json(game, product)
-        shutil.copyfile(os.path.join(os.path.dirname(TOOLS), "seeds.txt"),
-                        os.path.join(game, "seeds.txt"))
+        for name in ("seeds.txt", "menu.json"):
+            shutil.copyfile(os.path.join(os.path.dirname(TOOLS), name), os.path.join(game, name))
 
     prog.step(2 if reuse else 1)
     t_build = time.time()
@@ -462,14 +479,15 @@ def cmd_build(a):
     if watcher.is_alive():
         watcher.join()
     if not ok:
-        fail("Building port.exe failed (see log).")
+        fail("Building the game failed (see log).")
     if not os.path.isfile(exe):
-        fail("Building port.exe failed: %s is missing." % exe)
+        fail("Building the game failed: %s is missing." % exe)
     emit("build step: %.0f s" % (time.time() - t_build))
 
     prog.step(3)
     if not a.keep_build:
         shutil.rmtree(build, ignore_errors=True)
+    place_sdl(out)
     write_mark(built, key)
     emit("finished in %.0f s" % (time.time() - t0))
     if LAUNCHER:

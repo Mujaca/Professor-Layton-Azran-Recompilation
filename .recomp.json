@@ -7,13 +7,13 @@
   "project": "Professor Layton and the Azran Legacy - Static Recompilation",
   "status": "in-progress",
   "started": "2026-11-16",
-  "targets": ["Windows"],
+  "targets": ["Windows", "Linux"],
   "toolchain": "3DS Recomp Core",
-  "approach": "Static recompilation of the ARM11 code to C, own runtime with a Direct3D 11 renderer",
+  "approach": "Static recompilation of the ARM11 code to C, own runtime with a Direct3D 11 and Vulkan renderer",
   "maintainers": [{ "name": "Mujaca", "link": "https://github.com/Mujaca" }],
   "links": [
     { "label": "3DS Recomp Core", "url": "https://github.com/Mujaca/3DS-Recomp-Core" },
     { "label": "Modding guide", "url": "https://github.com/Mujaca/Professor-Layton-Azran-Recompilation/blob/master/docs/MODDING_GUIDE.md" }
   ],
-  "notes": "Boots to the title menu, loads saves, plays story scenes, puzzles and action scenes with sound. Not yet verified in a full playthrough. The builder package turns your own decrypted dump into a native Windows executable."
+  "notes": "Boots to the title menu, loads saves, plays story scenes, puzzles and action scenes with sound. Not yet verified in a full playthrough. The builder package turns your own decrypted dump into a native Windows or Linux executable."
 }
