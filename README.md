@@ -114,7 +114,7 @@ The language of the game is the language of your cartridge.
 | Language | Product code | Title ID | Status |
 | --- | --- | --- | --- |
 | English | `CTR-P-AL6P` | `00040000000F3000` | tested |
-| German | `CTR-P-AL6D` | `00040000000F3100` | starts, first scenes tested |
+| German | `CTR-P-AL6D` | `00040000000F3100` | works, not played through yet |
 | French | `CTR-P-AL6F` | `00040000000F3200` | untested |
 | Spanish | `CTR-P-AL6S` | `00040000000F3300` | untested |
 | Italian | `CTR-P-AL6I` | `00040000000F3400` | untested |
@@ -210,9 +210,8 @@ are not supported.
 
 **Can I play in German, French, Spanish, Italian or Dutch?** Yes, with the
 cartridge of that language: in Europe every language was sold as its own
-cartridge, and each contains only that language. English and German are tested,
-the others are not. The language setting in the options menu only changes the
-menu itself (English or German).
+cartridge, and each contains only that language, so there is no language
+setting. English and German are tested, the others are not.
 
 **Does it run on Linux, macOS or the Steam Deck?** Only Windows 10/11 is
 supported and tested.
